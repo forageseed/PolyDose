@@ -138,6 +138,7 @@ At 1×, same setup:
 | **Read-level emission**, kwin fragments, e = 0.06 | 281k | **0.727** | **0.699** | **0.638** | **0.372** | **0.815** | 0.838 | 0.761 | 20 min / 9.1 GB |
 
 Sensitivity to the read mismatch parameter at 2×: with e = 0.03, hard is 0.786, bal 0.763 and het 0.712, against 0.789, 0.764 and 0.708 with e = 0.06. The result does not depend on fine-tuning e.
+Simple ensembling does not work. Averaging the posterior-mean dosages of the site-level (281k) and read-level runs and rounding gives 0.774 at 2× with equal weights and 0.778 with weight 0.7 on read-level, both below read-level alone (0.789). Rounding an averaged mean pulls calls toward the middle, so the two emissions have to be combined inside the model.
 
 ### 4.6 Known limitations of this truth
 
