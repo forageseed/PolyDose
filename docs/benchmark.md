@@ -107,7 +107,28 @@ Per-class recall (hard truth), PolyDose:
 
 Zhongmu No.1 scores 0.725 at 2× and 0.906 at 10×, close to the mean. There is no sign that it gains from the related ZM3 and ZM4 haplotypes in the panel.
 
-### 4.5 Known limitations of this truth
+### 4.5 Development results (2×)
+
+These runs are being developed, so the numbers will change. All of them use the same 18 test samples, the same downsampled reads and the same truth as §4.3. Allele counts come from kwin on the chr1 reads.
+
+| Version | SNPs in HMM | hard | bal | het | NRD | r² all | rec0 | rec4 | Time / memory (18 samples) |
+|---|---|---|---|---|---|---|---|---|---|
+| Site-level, mpileup counts (§4.3) | 50k | 0.733 | 0.692 | 0.578 | 0.373 | 0.822 | 0.897 | 0.838 | — |
+| Site-level, kwin counts | 50k | 0.727 | 0.686 | 0.575 | 0.380 | 0.815 | 0.885 | 0.833 | 5.5 min / 1.6 GB |
+| Site-level, kwin counts | 281k | 0.753 | 0.709 | 0.588 | 0.349 | 0.828 | 0.915 | 0.881 | 30 min / 8.9 GB |
+| **Read-level emission**, kwin fragments, e = 0.06 | 281k | **0.789** | **0.764** | **0.708** | **0.293** | **0.861** | 0.882 | 0.831 | 21 min / 9.1 GB |
+
+What the rows show:
+- **kwin counts lose almost nothing.** On the same 50k SNPs they are within 0.6 points of the mpileup counts.
+- **More SNPs mostly help homozygous calls.** Going to all 281k SNPs raises *d* = 0 and 4 recall; heterozygous accuracy gains only 1 point.
+- **Read-level emission is the larger step.** A fragment (read pair) covering several SNPs comes from one chromosome copy. Scoring the whole fragment against each copy, rather than each SNP separately, uses that phase information and counts every fragment once. Heterozygous accuracy rises from 0.588 to 0.708.
+- **Fragments.** At 2× there are about 206k fragments per sample, covering 2.58 SNPs on average.
+
+Calibration of the read-level run: calls with posterior 0.9–0.99 are correct 98.2% of the time, so its posteriors are conservative.
+
+Open issue: homozygous recall is a little lower with read-level emission (rec0 0.882 vs 0.915). Combining the two emissions is the next step. Results at 1× are pending.
+
+### 4.6 Known limitations of this truth
 
 - **Shared reads.** Truth and test reads overlap: the low-depth subset is part of the full-depth reads. This is the standard design (QUILT, GLIMPSE2), but it slightly favours read-based methods over population-based ones. A stricter variant, with truth called from the reads left out of the subset, is planned.
 - **Truth error.** On hard truth it is about 0.75%, so accuracies above about 0.99 cannot be resolved.
