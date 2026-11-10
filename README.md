@@ -1,5 +1,7 @@
 # PolyDose
 
+**English** | [中文](README.zh-CN.md)
+
 **Haplotype-aware allele dosage calling for autopolyploids from low-depth sequencing.**
 
 PolyDose estimates SNP allele dosage (0–4 for a tetraploid) from low-coverage (1–10×) short reads by modelling each sample as a mosaic of haplotypes from a phased reference panel. Per-site callers such as updog or a read ratio see only the reads at one site. A haplotype segment is shared by many neighbouring sites, so PolyDose pools their reads, which is where most of its gain at low depth comes from.
