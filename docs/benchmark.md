@@ -107,7 +107,7 @@ Per-class recall (hard truth), PolyDose:
 
 Zhongmu No.1 scores 0.725 at 2× and 0.906 at 10×, close to the mean. There is no sign that it gains from the related ZM3 and ZM4 haplotypes in the panel.
 
-### 4.5 Development results (2×)
+### 4.5 Development results (1× and 2×)
 
 These runs are being developed, so the numbers will change. All of them use the same 18 test samples, the same downsampled reads and the same truth as §4.3. Allele counts come from kwin on the chr1 reads.
 
@@ -126,7 +126,18 @@ What the rows show:
 
 Calibration of the read-level run: calls with posterior 0.9–0.99 are correct 98.2% of the time, so its posteriors are conservative.
 
-Open issue: homozygous recall is a little lower with read-level emission (rec0 0.882 vs 0.915). Combining the two emissions is the next step. Results at 1× are pending.
+Open issue: homozygous recall is a little lower with read-level emission (rec0 0.882 vs 0.915). Combining the two emissions is the next step.
+
+At 1×, same setup:
+
+| Version | SNPs in HMM | hard | bal | het | NRD | r² all | rec0 | rec4 | Time / memory (18 samples) |
+|---|---|---|---|---|---|---|---|---|---|
+| Site-level, mpileup counts (§4.3) | 50k | 0.661 | 0.617 | 0.499 | 0.463 | 0.754 | 0.841 | 0.755 | — |
+| Site-level, kwin counts | 50k | 0.657 | 0.614 | 0.500 | 0.466 | 0.750 | 0.831 | 0.750 | 5.5 min / 1.6 GB |
+| Site-level, kwin counts | 281k | 0.691 | 0.641 | 0.500 | 0.429 | 0.770 | 0.884 | 0.833 | 30 min / 8.9 GB |
+| **Read-level emission**, kwin fragments, e = 0.06 | 281k | **0.727** | **0.699** | **0.638** | **0.372** | **0.815** | 0.838 | 0.761 | 20 min / 9.1 GB |
+
+Sensitivity to the read mismatch parameter at 2×: with e = 0.03, hard is 0.786, bal 0.763 and het 0.712, against 0.789, 0.764 and 0.708 with e = 0.06. The result does not depend on fine-tuning e.
 
 ### 4.6 Known limitations of this truth
 

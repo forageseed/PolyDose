@@ -50,7 +50,7 @@ Other results:
 
 - [ ] Clean command-line tools: `polydose panel`, `kwin`, `polydose call`, with VCF in and out
 - [ ] Denser SNP sets (all known SNPs instead of a subset)
-- [ ] Read-level emission: reads that span several SNPs carry phase information (prototype: 2× accuracy 0.733 → 0.789, see [docs/benchmark.md](docs/benchmark.md#45-development-results-2))
+- [ ] Read-level emission: reads that span several SNPs carry phase information (prototype: accuracy 0.661 → 0.727 at 1× and 0.733 → 0.789 at 2×, see [docs/benchmark.md](docs/benchmark.md#45-development-results-1-and-2))
 - [ ] Whole-genome runs and ploidy 6 and 8
 - [ ] Larger panels: pre-select candidate haplotypes per region
 - [ ] Benchmarks on more species and panels
