@@ -20,30 +20,30 @@ PolyDose estimates SNP allele dosage (0–4 for a tetraploid) from low-coverage 
    - **Emission:** each copy may differ from the haplotype it copies with probability θ. This gives a distribution over the true dosage *d*, which is combined with a binomial read likelihood on *d/P* that includes a sequencing error term.
    - **Output:** forward–backward gives, per site, the posterior over dosage, the maximum-posterior call, the posterior probability (for filtering) and the posterior mean dosage (for GWAS or genomic prediction).
 
-PolyDose needs no pedigree, no prior genotype calls and no per-site allele-bias fit.
+PolyDose needs no pedigree, no prior genotype calls and no per-site allele-bias fit. Full model: [docs/method.md](docs/method.md).
 
 ## Preliminary results
 
-Data: alfalfa, chromosome 1, 50,000 SNPs, 16-haplotype panel, 18 held-out samples (620,448 sample × site calls).
+Data and truth:
+- Alfalfa chromosome 1, 50,000 SNPs, a 16-haplotype panel and 18 held-out samples.
+- Reads were really downsampled from the same libraries.
+- Truth is updog on the same samples at full depth (~30×), and is independent of every compared method. The full evaluation standard is in [docs/benchmark.md](docs/benchmark.md).
 
-- **Downsampling.** Reads were really downsampled from the same libraries.
-- **Truth.** The same sample at full depth (~30×), using sites where three per-site callers agree with high posterior. This truth covers only about 70% of sites, mostly the easier ones, so absolute accuracies are optimistic. The ranking of methods is the more reliable result.
-
-Exact dosage accuracy (0–4):
+Dosage accuracy (0–4) on truth calls with posterior ≥ 0.95. Balanced accuracy, the mean recall over dosage classes, is in parentheses:
 
 | Depth | PolyDose | varigraph 1.0.8 | varigraph + our polyploid fixes¹ | Read ratio² |
 |---|---|---|---|---|
-| 1× | **0.673** | 0.251 | 0.636 | 0.591 |
-| 2× | **0.746** | 0.281 | 0.702 | 0.642 |
-| 5× | **0.850** | 0.355 | 0.780 | 0.760 |
-| 10× | **0.922** | 0.486 | 0.834 | 0.842 |
+| 1× | **0.661** (0.617) | 0.260 (0.286) | 0.625 (0.584) | 0.561 (0.458) |
+| 2× | **0.733** (0.692) | 0.289 (0.312) | 0.690 (0.648) | 0.614 (0.520) |
+| 5× | **0.837** (0.805) | 0.362 (0.374) | 0.767 (0.725) | 0.737 (0.671) |
+| 10× | **0.909** (0.886) | 0.486 (0.469) | 0.819 (0.778) | 0.820 (0.775) |
 
 ¹ [JiaoLab2021/varigraph#23](https://github.com/JiaoLab2021/varigraph/pull/23)
 ² Scored only at sites with at least one read: 66% of sites at 1× and 88% at 2×.
 
 Other results:
-- At 10×, heterozygous sites (dosage 1–3) are called correctly 0.846 of the time.
-- Keeping only calls with posterior ≥ 0.9 gives 0.986 accuracy at 10×, with 71% of calls retained.
+- Dosage r² against truth at 2× is 0.82 for PolyDose and 0.63 for the read ratio.
+- At 10×, heterozygous sites (dosage 1–3) are called correctly 0.828 of the time.
 - Runtime is a few minutes and about 3 GB of memory for 18 samples per depth.
 
 ## Roadmap
