@@ -184,7 +184,23 @@ To see whether the 16-haplotype panel limits accuracy, the HMM was run on the fu
 - **The panel is the main limit.** The 17% of genotypes it cannot explain produce 34–55% of all errors. Where it does explain the genotype, read-level emission already reaches 0.867 at 2×.
 - This split overstates what a better panel would give, because the explained sites are also the easier ones. It does show that 0.85 at 2× needs a panel that covers the samples better, not more tuning of the emission.
 
-### 4.8 Known limitations of this truth
+### 4.8 Learning the panel from the cohort (EM), first trial
+
+The panel is turned into a matrix q[t, k] = P(alt | haplotype k, SNP t). The 16 assembled haplotypes keep their alleles; their missing alleles (7.2% of the panel, previously fixed at 0.5) are learned, and extra founder haplotypes are added that start near the cohort allele frequency. Each EM iteration runs the PolyDose forward-backward on every sample, splits each read over the haplotypes in proportion to their expected usage, and updates q (the tetraploid analogue of STITCH). Six iterations, site-level emission, 50k SNPs, test samples scored at their real downsampled depth.
+
+| Panel | Learned from | hard 1× | hard 2× | hard 5× | hard 10× | het 2× | rec0 2× | rec4 2× | Time / memory per process |
+|---|---|---|---|---|---|---|---|---|---|
+| 16 haplotypes, fixed (§4.3) | — | 0.661 | 0.733 | 0.837 | 0.909 | 0.578 | 0.897 | 0.838 | — |
+| 16, missing alleles learned | 18 tune samples, full depth | 0.681 | 0.750 | 0.847 | 0.914 | 0.588 | 0.914 | 0.871 | 31 min / 3.2 GB |
+| 16 + 4 new haplotypes | 18 tune samples, full depth | 0.690 | 0.757 | 0.853 | 0.919 | 0.588 | 0.926 | 0.885 | 74 min / 7.1 GB |
+| 16 + 4 new haplotypes | all 36 samples at 2×, no truth | 0.682 | 0.736 | 0.842 | 0.914 | 0.538 | 0.929 | 0.893 | 68 min / 7.1 GB |
+
+- **Learning the panel helps, but by 2–3 points, not the 13 the diagnostic in §4.7 left room for.** Most of the gain comes from filling in the missing panel alleles (+1.7 at 2×); four new haplotypes add 0.7.
+- **The gain is in homozygous calls.** Heterozygous accuracy at 2× moves from 0.578 to 0.588 with deep learning data and falls to 0.538 when the panel is learned from 2× data alone.
+- **36 samples are too few to learn founder haplotypes from low-depth reads.** After six iterations only 38–49% of the new haplotype entries are sharper than 0.1 / 0.9, and EM has not converged (mean change in q still 0.015).
+- The test samples are not used when learning from the tune samples. The 2× cohort run uses the test reads but no truth.
+
+### 4.9 Known limitations of this truth
 
 - **Shared reads.** Truth and test reads overlap: the low-depth subset is part of the full-depth reads. This is the standard design (QUILT, GLIMPSE2), but it slightly favours read-based methods over population-based ones. A stricter variant, with truth called from the reads left out of the subset, is planned.
 - **Truth error.** On hard truth it is about 0.75%, so accuracies above about 0.99 cannot be resolved.
