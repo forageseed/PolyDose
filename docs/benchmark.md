@@ -210,14 +210,16 @@ The two improvements are put together. The panel is learned as in §4.8, but on 
 | Same, chromosome in six pieces (control) | 0.727 | 0.789 | 0.764 | 0.708 | 0.293 | 0.861 | 0.882 | 0.831 | — | 23 min / 2.5 GB |
 | 16, missing alleles learned | 0.750 | 0.808 | 0.784 | 0.725 | 0.268 | 0.875 | 0.897 | 0.863 | 91 min / 1.7 GB | 11 min / 2.5 GB |
 | **16 + 4 new haplotypes** | **0.761** | **0.819** | **0.794** | **0.733** | **0.255** | **0.884** | **0.908** | **0.877** | 171 min / 3.5 GB | 25 min / 3.6 GB |
+| 16 + 4 new, 12 iterations | 0.764 | 0.822 | 0.797 | 0.736 | 0.251 | 0.886 | 0.910 | 0.882 | + 234 min / 3.5 GB | 39 min / 3.6 GB |
+| 16 + 8 new (4 continued, 4 added; 8 more iterations) | 0.764 | 0.821 | 0.797 | 0.736 | 0.252 | 0.886 | 0.909 | 0.881 | + 317 min / 3.5 GB | 37 min / 3.5 GB |
 
 Memory is per process (16–18 processes for learning, 9–18 for calling); the runs shared the machine, so times are upper bounds.
 
 - **The two gains add up.** Learning the panel gives +3.0 points at 2× and +3.4 at 1× on top of read-level emission, about what it gave with site-level emission (§4.8).
 - **Heterozygous calls improve too** (0.708 to 0.733 at 2×), unlike in §4.8.
 - **New haplotypes help more on dense SNPs**: +1.1 points at 2×, against +0.7 on the 50k SNPs.
-- EM has not converged after six iterations (mean change in q 0.013; 47% of the new-haplotype entries sharper than 0.1 / 0.9).
-- **0.819 is the best 2× result so far; the 0.85 target is 3 points away.**
+- **More EM iterations and more new haplotypes do not help.** Six more iterations add 0.3 points at 2× (mean change in q falls from 0.013 to 0.005). Eight new haplotypes instead of four give the same accuracy (0.821); only 41% of their entries become sharper than 0.1 / 0.9, against 52% with four. With 18 learning samples the panel is as good as this approach can make it.
+- **0.82 is the best 2× result so far; the 0.85 target is 3 points away** and needs more samples to learn from, not more fitting on these.
 
 ### 4.10 Known limitations of this truth
 
