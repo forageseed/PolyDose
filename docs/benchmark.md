@@ -200,7 +200,26 @@ The panel is turned into a matrix q[t, k] = P(alt | haplotype k, SNP t). The 16 
 - **36 samples are too few to learn founder haplotypes from low-depth reads.** After six iterations only 38–49% of the new haplotype entries are sharper than 0.1 / 0.9, and EM has not converged (mean change in q still 0.015).
 - The test samples are not used when learning from the tune samples. The 2× cohort run uses the test reads but no truth.
 
-### 4.9 Known limitations of this truth
+### 4.9 Learned panel with read-level emission
+
+The two improvements are put together. The panel is learned as in §4.8, but on all 281k chr1 SNPs, from the full-depth counts of the 18 tune samples (six EM iterations, site-level emission; 18% of the panel alleles are missing on these SNPs). The test samples are then called with read-level emission (§4.5), where a learned entry q replaces the 0/1 allele: a read that shows ALT has probability q(1 − e) + (1 − q)e. For speed and memory the chromosome is cut into six independent pieces; the control row shows that this changes nothing.
+
+| Panel (281k SNPs, read-level emission, e = 0.06) | hard 1× | hard 2× | bal 2× | het 2× | NRD 2× | r² 2× | rec0 2× | rec4 2× | Learning | Calling, per depth |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 16 haplotypes, fixed (§4.5) | 0.727 | 0.789 | 0.764 | 0.708 | 0.293 | 0.861 | 0.882 | 0.831 | — | 21 min / 9.1 GB |
+| Same, chromosome in six pieces (control) | 0.727 | 0.789 | 0.764 | 0.708 | 0.293 | 0.861 | 0.882 | 0.831 | — | 23 min / 2.5 GB |
+| 16, missing alleles learned | 0.750 | 0.808 | 0.784 | 0.725 | 0.268 | 0.875 | 0.897 | 0.863 | 91 min / 1.7 GB | 11 min / 2.5 GB |
+| **16 + 4 new haplotypes** | **0.761** | **0.819** | **0.794** | **0.733** | **0.255** | **0.884** | **0.908** | **0.877** | 171 min / 3.5 GB | 25 min / 3.6 GB |
+
+Memory is per process (16–18 processes for learning, 9–18 for calling); the runs shared the machine, so times are upper bounds.
+
+- **The two gains add up.** Learning the panel gives +3.0 points at 2× and +3.4 at 1× on top of read-level emission, about what it gave with site-level emission (§4.8).
+- **Heterozygous calls improve too** (0.708 to 0.733 at 2×), unlike in §4.8.
+- **New haplotypes help more on dense SNPs**: +1.1 points at 2×, against +0.7 on the 50k SNPs.
+- EM has not converged after six iterations (mean change in q 0.013; 47% of the new-haplotype entries sharper than 0.1 / 0.9).
+- **0.819 is the best 2× result so far; the 0.85 target is 3 points away.**
+
+### 4.10 Known limitations of this truth
 
 - **Shared reads.** Truth and test reads overlap: the low-depth subset is part of the full-depth reads. This is the standard design (QUILT, GLIMPSE2), but it slightly favours read-based methods over population-based ones. A stricter variant, with truth called from the reads left out of the subset, is planned.
 - **Truth error.** On hard truth it is about 0.75%, so accuracies above about 0.99 cannot be resolved.
