@@ -117,16 +117,17 @@ These runs are being developed, so the numbers will change. All of them use the 
 | Site-level, kwin counts | 50k | 0.727 | 0.686 | 0.575 | 0.380 | 0.815 | 0.885 | 0.833 | 5.5 min / 1.6 GB |
 | Site-level, kwin counts | 281k | 0.753 | 0.709 | 0.588 | 0.349 | 0.828 | 0.915 | 0.881 | 30 min / 8.9 GB |
 | **Read-level emission**, kwin fragments, e = 0.06 | 281k | **0.789** | **0.764** | **0.708** | **0.293** | **0.861** | 0.882 | 0.831 | 21 min / 9.1 GB |
+| Combined emission (read-level for fragments with ≥ 2 SNPs, site-level for the rest) | 281k | 0.789 | 0.765 | 0.709 | 0.293 | 0.861 | 0.883 | 0.831 | 14 min / 8.8 GB |
 
 What the rows show:
-- **kwin counts lose almost nothing.** On the same 50k SNPs they are within 0.6 points of the mpileup counts.
+- **kwin counts lose little when it sees only chr1 reads.** On the same 50k SNPs they are within 0.6 points of the mpileup counts. On whole-genome reads the loss is larger (§4.6).
 - **More SNPs mostly help homozygous calls.** Going to all 281k SNPs raises *d* = 0 and 4 recall; heterozygous accuracy gains only 1 point.
 - **Read-level emission is the larger step.** A fragment (read pair) covering several SNPs comes from one chromosome copy. Scoring the whole fragment against each copy, rather than each SNP separately, uses that phase information and counts every fragment once. Heterozygous accuracy rises from 0.588 to 0.708.
 - **Fragments.** At 2× there are about 206k fragments per sample, covering 2.58 SNPs on average.
 
 Calibration of the read-level run: calls with posterior 0.9–0.99 are correct 98.2% of the time, so its posteriors are conservative.
 
-Open issue: homozygous recall is a little lower with read-level emission (rec0 0.882 vs 0.915). Combining the two emissions is the next step.
+Homozygous recall is a little lower with read-level emission (rec0 0.882 vs 0.915). Combining the two emissions inside the model does not recover it: 42% of fragments cover one SNP, and moving them to the site-level emission changes hard accuracy by less than 0.001 at both depths. The emission is not what limits accuracy here (§4.7).
 
 At 1×, same setup:
 
@@ -136,11 +137,54 @@ At 1×, same setup:
 | Site-level, kwin counts | 50k | 0.657 | 0.614 | 0.500 | 0.466 | 0.750 | 0.831 | 0.750 | 5.5 min / 1.6 GB |
 | Site-level, kwin counts | 281k | 0.691 | 0.641 | 0.500 | 0.429 | 0.770 | 0.884 | 0.833 | 30 min / 8.9 GB |
 | **Read-level emission**, kwin fragments, e = 0.06 | 281k | **0.727** | **0.699** | **0.638** | **0.372** | **0.815** | 0.838 | 0.761 | 20 min / 9.1 GB |
+| Combined emission | 281k | 0.728 | 0.700 | 0.638 | 0.371 | 0.815 | 0.839 | 0.762 | 13 min / 8.8 GB |
 
 Sensitivity to the read mismatch parameter at 2×: with e = 0.03, hard is 0.786, bal 0.763 and het 0.712, against 0.789, 0.764 and 0.708 with e = 0.06. The result does not depend on fine-tuning e.
 Simple ensembling does not work. Averaging the posterior-mean dosages of the site-level (281k) and read-level runs and rounding gives 0.774 at 2× with equal weights and 0.778 with weight 0.7 on read-level, both below read-level alone (0.789). Rounding an averaged mean pulls calls toward the middle, so the two emissions have to be combined inside the model.
 
-### 4.6 Known limitations of this truth
+### 4.6 Alignment-free counting on whole-genome reads
+
+The kwin rows in §4.5 used only the reads that belong to chr1. Here kwin receives the whole-genome reads of each downsampled sample, as it would in practice, and the counts go into the same site-level HMM on the 50k SNPs.
+
+| Depth | hard, align + mpileup | hard, kwin | bal, align | bal, kwin | rec0, align | rec0, kwin |
+|---|---|---|---|---|---|---|
+| 1× | 0.661 | 0.644 | 0.617 | 0.606 | 0.841 | 0.798 |
+| 2× | 0.733 | 0.713 | 0.692 | 0.676 | 0.897 | 0.852 |
+| 5× | 0.837 | 0.807 | 0.805 | 0.778 | 0.953 | 0.906 |
+| 10× | 0.909 | 0.867 | 0.886 | 0.845 | 0.986 | 0.936 |
+
+- **kwin is less accurate on whole-genome reads, and the gap grows with depth** (1.7 points at 1×, 4.2 at 10×). The loss is mostly in homozygous calls, so some reads from other chromosomes are being placed on chr1 SNPs. Heterozygous accuracy is unchanged at 1× and 2× (0.505 and 0.578 against 0.499 and 0.578).
+- With chr1 reads only, the gap was 0.6 points (§4.5). The difference between the two is the cost of misplaced reads.
+
+Cost of counting, 10× whole-genome reads, mean of 3 samples, 16 threads each:
+
+| Pipeline | Wall time | CPU time | Peak memory |
+|---|---|---|---|
+| bwa-mem2 + sort + index + mpileup | 54.9 min | 13.5 h | 14.9 GB |
+| kwin | 4.3 min | 0.5 h | 1.6 GB |
+
+kwin is about 13 times faster in wall time and uses about a tenth of the memory.
+
+### 4.7 Where the errors come from: the panel
+
+To see whether the 16-haplotype panel limits accuracy, the HMM was run on the full-depth counts (about 30×) of the test samples, and each SNP was predicted from the panel path alone, leaving the reads at that SNP out. With deep data at every other SNP the path is as well determined as it can be, so a wrong leave-one-out call means that no mosaic of four panel haplotypes represents the sample at that SNP. Run time: 3 min, 3.2 GB.
+
+- The panel explains **82.9%** of hard-truth genotypes (97.0% within one dose). By dosage 0–4: 0.895, 0.790, 0.748, 0.767, 0.858.
+- Accuracy of the low-depth runs, split by whether the panel explains the genotype:
+
+| Run | All | Panel explains | Panel does not explain | Share of errors at unexplained sites |
+|---|---|---|---|---|
+| Site-level 1× | 0.661 | 0.731 | 0.319 | 34% |
+| Site-level 2× | 0.733 | 0.807 | 0.376 | 40% |
+| Site-level 5× | 0.837 | 0.899 | 0.538 | 49% |
+| Site-level 10× | 0.909 | 0.950 | 0.708 | 55% |
+| Read-level 1× | 0.727 | 0.806 | 0.343 | 41% |
+| Read-level 2× | 0.789 | 0.867 | 0.413 | 48% |
+
+- **The panel is the main limit.** The 17% of genotypes it cannot explain produce 34–55% of all errors. Where it does explain the genotype, read-level emission already reaches 0.867 at 2×.
+- This split overstates what a better panel would give, because the explained sites are also the easier ones. It does show that 0.85 at 2× needs a panel that covers the samples better, not more tuning of the emission.
+
+### 4.8 Known limitations of this truth
 
 - **Shared reads.** Truth and test reads overlap: the low-depth subset is part of the full-depth reads. This is the standard design (QUILT, GLIMPSE2), but it slightly favours read-based methods over population-based ones. A stricter variant, with truth called from the reads left out of the subset, is planned.
 - **Truth error.** On hard truth it is about 0.75%, so accuracies above about 0.99 cannot be resolved.
