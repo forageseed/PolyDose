@@ -165,6 +165,32 @@ Cost of counting, 10× whole-genome reads, mean of 3 samples, 16 threads each:
 
 kwin is about 13 times faster in wall time and uses about a tenth of the memory.
 
+**Where the misplaced reads come from, and a fix (kwin v2).** On the same 10× reads, at sample-sites that are clean homozygotes at full depth, a read of the other allele is a wrong read:
+
+| Counter (6 test samples, 10×) | Depth at sites | Wrong reads, truth dosage 0 | Wrong reads, truth dosage 4 |
+|---|---|---|---|
+| align + mpileup | 10.5 | < 0.01% | < 0.01% |
+| kwin v1 | 11.0 | 2.98% | 2.07% |
+| kwin + decoy filter | 10.3 | 0.68% | 0.56% |
+| **kwin v2: decoy filter + ≥ 2 anchor k-mers on the diagonal** | 10.3 | 0.57% | 0.46% |
+| kwin + decoy + whole-read mismatch limit (≤ 14) | 8.1 | 0.22% | 0.19% |
+
+- The wrong reads are systematic: 1% of the sites carry about two thirds of them and 5% carry nearly all; 85–90% of the sites never show one.
+- v1 only required an anchor k-mer to be unique in the reference haplotype. The **decoy filter** also drops every anchor k-mer that occurs on a non-homologous sequence of any panel assembly (16 haplotypes), so paralogs that are missing or diverged in the reference haplotype can no longer anchor reads. It removes 2.7% of the anchor k-mers. The scan is done once (7.7 min, 7.2 GB) and cached.
+- A limit on mismatches over the whole read removes more wrong reads but also a fifth to a third of all reads, and it weakens the heterozygous signal. Placement is ungapped, so reads with an indel are counted as full of mismatches; this option is not used.
+
+Whole-genome reads, 18 test samples, site-level HMM on the 50k SNPs:
+
+| Depth | hard, align + mpileup | hard, kwin v1 | hard, kwin v2 | rec0, align | rec0, v1 | rec0, v2 | het, align | het, v1 | het, v2 |
+|---|---|---|---|---|---|---|---|---|---|
+| 1× | 0.661 | 0.644 | **0.656** | 0.841 | 0.798 | 0.830 | 0.499 | 0.505 | 0.500 |
+| 2× | 0.733 | 0.713 | **0.726** | 0.897 | 0.852 | 0.884 | 0.578 | 0.578 | 0.574 |
+| 5× | 0.837 | 0.807 | **0.822** | 0.953 | 0.906 | 0.938 | 0.721 | 0.703 | 0.702 |
+| 10× | 0.909 | 0.867 | **0.883** | 0.986 | 0.936 | 0.968 | 0.828 | 0.789 | 0.790 |
+
+- **v2 closes about two thirds of the gap at 1× and 2×** (0.5 and 0.7 points left) **and a third to a half at 5× and 10×** (1.5 and 2.6 points left). The gain is in homozygous calls.
+- **What is left at higher depth is in heterozygous calls**, which the filter does not change (0.790 against 0.828 at 10×). Its cause is not known yet.
+
 ### 4.7 Where the errors come from: the panel
 
 To see whether the 16-haplotype panel limits accuracy, the HMM was run on the full-depth counts (about 30×) of the test samples, and each SNP was predicted from the panel path alone, leaving the reads at that SNP out. With deep data at every other SNP the path is as well determined as it can be, so a wrong leave-one-out call means that no mosaic of four panel haplotypes represents the sample at that SNP. Run time: 3 min, 3.2 GB.
