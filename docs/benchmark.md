@@ -266,7 +266,22 @@ Memory is per process (36 processes for learning, 18 for calling); the two learn
 - These 164 samples are shallow for a tetraploid. Whether deeper samples (60× and more) teach the panel better is not tested here.
 - **0.826 is the best 2× result so far.**
 
-### 4.11 Known limitations of this truth
+### 4.11 Cohort LD on top of the HMM (first look)
+
+polyRAD's LD step fails on 18 samples at 2× because it estimates LD from the low-depth samples themselves (hard accuracy 0.408 with it, 0.525 without, on the same counts). Here LD is estimated in the 182 learning samples instead: dosage estimates 4·alt/depth, with their sampling variance removed from the variances (reliability correction, as in LD estimation for polyploids from uncertain genotypes). For each evaluation SNP, the 20 SNPs within ±50 kb in strongest LD give a linear predictor of its dosage; on a test sample the predictor is fed the PolyDose posterior means of those SNPs. The prediction is combined with the PolyDose call by a two-parameter log-linear model, fitted by 2-fold cross-validation over the 18 test samples. The control is the same model without the LD term.
+
+| 2×, learned panel + read-level emission (§4.10, 0.826) | hard | het |
+|---|---|---|
+| PolyDose calls as they are | 0.826 | 0.741 |
+| LD predictor alone (neighbours only, no reads at the SNP) | 0.797 | — |
+| Combination without class offsets: control → with LD | 0.823 → 0.826 | 0.742 → **0.753** |
+| Combination with class offsets: control → with LD | 0.832 → **0.839** | 0.712 → 0.727 |
+
+- **Cohort LD adds a little: about 1 point**, either in heterozygous accuracy (no class offsets) or in hard accuracy (with class offsets, which move calls toward homozygotes and cost heterozygous accuracy). At 1× the picture is the same (het 0.667 to 0.685 without offsets).
+- **Most of the LD information is already in the HMM**: neighbours alone predict the genotype with 0.797 accuracy, close to the full call.
+- This is a post-hoc test. PolyDose's posterior was rebuilt from the call, its probability and the posterior mean, which loses information (the control without offsets is 0.3 points below the original calls), and the weights were fitted on test samples by cross-validation. A proper version would put the LD term inside the model. Run time: 6 min, 1.4 GB.
+
+### 4.12 Known limitations of this truth
 
 - **Shared reads.** Truth and test reads overlap: the low-depth subset is part of the full-depth reads. This is the standard design (QUILT, GLIMPSE2), but it slightly favours read-based methods over population-based ones. A stricter variant, with truth called from the reads left out of the subset, is planned.
 - **Truth error.** On hard truth it is about 0.75%, so accuracies above about 0.99 cannot be resolved.
