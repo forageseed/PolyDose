@@ -247,7 +247,26 @@ Memory is per process (16–18 processes for learning, 9–18 for calling); the 
 - **More EM iterations and more new haplotypes do not help.** Six more iterations add 0.3 points at 2× (mean change in q falls from 0.013 to 0.005). Eight new haplotypes instead of four give the same accuracy (0.821); only 41% of their entries become sharper than 0.1 / 0.9, against 52% with four. With 18 learning samples the panel is as good as this approach can make it.
 - **0.82 is the best 2× result so far; the 0.85 target is 3 points away** and needs more samples to learn from, not more fitting on these.
 
-### 4.10 Known limitations of this truth
+### 4.10 A larger unphased cohort, and a panel with no assemblies
+
+164 further alfalfa samples (in-house resequencing, unphased short reads, 11–24× raw depth relative to one haploid genome, about 4× per chromosome copy) were added to the 18 tune samples for learning. Their chr1 reads were realigned and counted exactly as for the other samples (mean 12 reads per site). They are used only for learning the panel; truth and test samples are unchanged. Two panels were learned from the 182 samples and used with read-level emission:
+
+| Panel (281k SNPs, read-level emission) | Assemblies used | hard 1× | hard 2× | bal 2× | het 2× | NRD 2× | r² 2× | rec0 2× | rec4 2× | Learning | Calling, per depth |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 16 haplotypes, fixed (§4.5) | 16 | 0.727 | 0.789 | 0.764 | 0.708 | 0.293 | 0.861 | 0.882 | 0.831 | — | 21 min / 9.1 GB |
+| 16 + 4 new, 18 samples, 12 iterations (§4.9) | 16 | 0.764 | 0.822 | 0.797 | 0.736 | 0.251 | 0.886 | 0.910 | 0.882 | see §4.9 | 39 min / 3.6 GB |
+| **16 + 4 new, 182 samples**, 4 more iterations | 16 | **0.769** | **0.826** | **0.802** | **0.741** | **0.245** | **0.889** | 0.914 | 0.888 | 795 min / 2.3 GB | 20 min / 3.6 GB |
+| **16 founder haplotypes learned from scratch, 182 samples**, 10 iterations | **none** | 0.746 | 0.809 | 0.777 | 0.690 | 0.270 | 0.882 | **0.928** | **0.902** | 817 min / 1.3 GB | 8 min / 2.4 GB |
+
+Memory is per process (36 processes for learning, 18 for calling); the two learning runs shared the machine with other jobs.
+
+- **A panel learned only from unphased short reads works.** With no assembly at all, 16 founder haplotypes learned from 182 samples reach 0.809 at 2×, above the 16 assembled haplotypes used as they are (0.789). Homozygous calls are better (rec0 0.928 against 0.882), heterozygous calls a little worse (0.690 against 0.708).
+- **Adding 164 samples to the assembled panel gives another 0.5 points** (0.822 to 0.826). After four iterations 59% of the new-haplotype entries are sharper than 0.1 / 0.9, against 52% with 18 samples.
+- **The learned-from-scratch panel is not converged** after ten iterations (56% of entries sharp, mean change in q 0.010), so its numbers are a lower bound.
+- These 164 samples are shallow for a tetraploid. Whether deeper samples (60× and more) teach the panel better is not tested here.
+- **0.826 is the best 2× result so far.**
+
+### 4.11 Known limitations of this truth
 
 - **Shared reads.** Truth and test reads overlap: the low-depth subset is part of the full-depth reads. This is the standard design (QUILT, GLIMPSE2), but it slightly favours read-based methods over population-based ones. A stricter variant, with truth called from the reads left out of the subset, is planned.
 - **Truth error.** On hard truth it is about 0.75%, so accuracies above about 0.99 cannot be resolved.
