@@ -281,6 +281,24 @@ polyRAD's LD step fails on 18 samples at 2× because it estimates LD from the lo
 - **Most of the LD information is already in the HMM**: neighbours alone predict the genotype with 0.797 accuracy, close to the full call.
 - This is a post-hoc test. PolyDose's posterior was rebuilt from the call, its probability and the posterior mean, which loses information (the control without offsets is 0.3 points below the original calls), and the weights were fitted on test samples by cross-validation. A proper version would put the LD term inside the model. Run time: 6 min, 1.4 GB.
 
+**The LD term inside the model.** The predictor was computed for all 280,735 SNPs (39 s, 1.7 GB). Sites whose neighbours are nearly collinear get unstable weights (sum of absolute weights above 10; predictions as far as −508 and 364) and are given no LD term; 91.4% of the SNPs keep one, and the prediction m is clipped to 0–4. The term is F(d) = exp(−β (d − m)² / (2 (v + 0.1))), v being the residual variance of the predictor, and m uses the posterior means of a first pass without LD. Mode A multiplies it into the dosage step only, so the haplotype path is unchanged and β = 0 is the original model; mode B also uses it as an emission factor of the state, so it can move the path. Full posteriors, no rebuilding.
+
+| 2×, 18 test samples | β | hard | het | recall of dosage 0 / 4 |
+|---|---|---|---|---|
+| original calls (= mode A, β 0) | 0 | 0.8263 | 0.7408 | 0.914 / 0.888 |
+| A: dosage step | 0.3 | 0.8270 | 0.7513 | 0.907 / 0.878 |
+| A | 0.6 | 0.8269 | 0.7570 | 0.902 / 0.872 |
+| A | 1 | 0.8250 | 0.7604 | 0.896 / 0.865 |
+| A | 1.5 | 0.8221 | 0.7616 | 0.889 / 0.858 |
+| B: also emission | 0.15 | 0.8269 | 0.7516 | 0.907 / 0.878 |
+| B | 0.3 | 0.8267 | 0.7569 | 0.902 / 0.871 |
+| B | 0.6 | 0.8255 | 0.7612 | 0.896 / 0.865 |
+
+- **Heterozygous accuracy rises by about 2 points, hard accuracy does not move.** With β chosen on the other half of the test samples: het 0.739 → 0.760 (A) and 0.760 (B), mean per sample; hard 0.826 → 0.826 (A) and 0.827 (B). The LD term turns some true homozygotes into heterozygotes, which cancels the gain.
+- **Letting LD move the path adds nothing**: B at β is the same as A at 2β, within 0.001. The LD predictor is built from the first pass of the same model, so it carries little that the path does not already have.
+- **Inside the model is slightly better than post-hoc** (het 0.760 against 0.753), but cohort LD remains worth 1–2 points of heterozygous accuracy and nothing on hard accuracy. 0.826 stays the best 2× hard result.
+- Each run: 114–122 min wall on a heavily loaded server (load above 300), 18 processes, 3.6 GB peak per process. A first run without the stability rule gave invalid values at 715 of 5.05 million cells in mode A and on every site in mode B; those numbers are discarded.
+
 ### 4.12 Known limitations of this truth
 
 - **Shared reads.** Truth and test reads overlap: the low-depth subset is part of the full-depth reads. This is the standard design (QUILT, GLIMPSE2), but it slightly favours read-based methods over population-based ones. A stricter variant, with truth called from the reads left out of the subset, is planned.
