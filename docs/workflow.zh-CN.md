@@ -9,6 +9,7 @@ flowchart TD
     subgraph IN["输入"]
         REF["参考基因组<br/>+ 候选 SNP 位点"]
         ASM["已分相的单倍型组装<br/>（可选，例如 4 个四倍体 × 4 条 = 16 条）"]
+        VCF["或已分相的 VCF<br/>（PGGB、Minigraph-Cactus 等）"]
         COH["未分相的群体短读段<br/>（可选，几十到几百个样本）"]
         SMP["待测样本的低深度短读段<br/>（1–10×）"]
     end
@@ -42,6 +43,7 @@ flowchart TD
     end
 
     ASM --> P1 --> P2 --> P4
+    VCF -- "vcf_to_panel.py" --> P2
     REF --> P1
     COH --> P3 --> P4
     P2 -. "没有群体数据时直接用" .-> P5
@@ -89,6 +91,6 @@ flowchart TD
 | 群体 EM 学习面板 | 原型已验证 |
 | kwin 免比对计数 | 原型已验证，全基因组读段上比比对路线低 0.5–2.6 个百分点 |
 | 群体 LD 项 | 试验性，2× 杂合准确率 0.741 → 0.760，总准确率不变 |
-| 从已分相 VCF（PGGB、Minigraph-Cactus）读入面板 | 尚未实现 |
+| 从已分相 VCF（PGGB、Minigraph-Cactus）读入面板 | 已实现：[`scripts/vcf_to_panel.py`](../scripts/vcf_to_panel.py)。用苜蓿面板做了往返验证（245,743 个位点 × 16 条单倍型，全部一致；10 秒，0.16 GB）；还没有在图工具实际输出的 VCF 上跑过 |
 | 结构变异分型 | 尚未实现 |
 | 全基因组运行、六倍体和八倍体 | 尚未验证 |

@@ -9,6 +9,7 @@ flowchart TD
     subgraph IN["Inputs"]
         REF["Reference genome<br/>+ candidate SNP sites"]
         ASM["Phased haplotype assemblies<br/>(optional, e.g. 4 tetraploids × 4 = 16)"]
+        VCF["or a phased VCF<br/>(PGGB, Minigraph-Cactus, ...)"]
         COH["Unphased cohort short reads<br/>(optional, tens to hundreds of samples)"]
         SMP["Low-depth short reads of the sample<br/>(1–10×)"]
     end
@@ -42,6 +43,7 @@ flowchart TD
     end
 
     ASM --> P1 --> P2 --> P4
+    VCF -- "vcf_to_panel.py" --> P2
     REF --> P1
     COH --> P3 --> P4
     P2 -. "used as is without a cohort" .-> P5
@@ -89,6 +91,6 @@ These are for 18 test samples, 281k SNPs, read-level emission and the alignment 
 | Cohort EM panel learning | prototype, validated |
 | kwin alignment-free counting | prototype, validated; 0.5–2.6 points below the alignment route on whole-genome reads |
 | Cohort LD term | experimental; heterozygous accuracy at 2× 0.741 → 0.760, hard accuracy unchanged |
-| Panel from a phased VCF (PGGB, Minigraph-Cactus) | not implemented |
+| Panel from a phased VCF (PGGB, Minigraph-Cactus) | implemented: [`scripts/vcf_to_panel.py`](../scripts/vcf_to_panel.py). Checked by a round trip of the alfalfa panel (245,743 sites × 16 haplotypes, every cell identical; 10 s, 0.16 GB); not yet run on a VCF written by a graph tool |
 | Structural-variant genotyping | not implemented |
 | Whole-genome runs, ploidy 6 and 8 | not validated |
