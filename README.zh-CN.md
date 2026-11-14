@@ -20,7 +20,7 @@ PolyDose 用低深度（1–10×）短读段估计 SNP 的等位剂量（四倍�
    - **发射：** 每条拷贝以概率 θ 与被拷贝的单倍型不同，由此得到真实剂量 *d* 的分布；再结合以 *d/P* 为期望比例、含测序错误项的二项读段似然。
    - **输出：** 前向–后向算法给出每个位点的剂量后验，以及最大后验剂量、后验概率（可用于过滤）和后验均值剂量（可直接用于 GWAS 或基因组预测）。
 
-PolyDose 不需要系谱，不需要预先分型，也不需要逐位点拟合等位偏好。完整模型见 [docs/method.zh-CN.md](docs/method.zh-CN.md)。
+PolyDose 不需要系谱，不需要预先分型，也不需要逐位点拟合等位偏好。整体流程图见 [docs/workflow.zh-CN.md](docs/workflow.zh-CN.md)，完整模型见 [docs/method.zh-CN.md](docs/method.zh-CN.md)。
 
 ## 初步结果
 

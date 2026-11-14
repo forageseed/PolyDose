@@ -20,7 +20,7 @@ PolyDose estimates SNP allele dosage (0–4 for a tetraploid) from low-coverage 
    - **Emission:** each copy may differ from the haplotype it copies with probability θ. This gives a distribution over the true dosage *d*, which is combined with a binomial read likelihood on *d/P* that includes a sequencing error term.
    - **Output:** forward–backward gives, per site, the posterior over dosage, the maximum-posterior call, the posterior probability (for filtering) and the posterior mean dosage (for GWAS or genomic prediction).
 
-PolyDose needs no pedigree, no prior genotype calls and no per-site allele-bias fit. Full model: [docs/method.md](docs/method.md).
+PolyDose needs no pedigree, no prior genotype calls and no per-site allele-bias fit. Flowchart of the whole pipeline: [docs/workflow.md](docs/workflow.md). Full model: [docs/method.md](docs/method.md).
 
 ## Preliminary results
 
