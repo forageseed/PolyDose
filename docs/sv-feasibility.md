@@ -42,3 +42,30 @@ The cheapest design lets SVs ride along: the HMM infers from SNPs which panel ha
 2. **Start from a trusted subset**: called in at least 12 haplotypes, carried by at least 2, with sequence-level merging of events at the same position.
 3. **Learn SV carrier probabilities by cohort EM**, as is done for missing SNP alleles, to make up for the small panel.
 4. **Truth**: full-depth alignments of the 36 samples are available, so spanning and supporting reads can be counted at the breakpoints; deletions first, where the evidence is cleanest. A rule for tetraploid SV dosage still has to be set.
+
+## 4. First genotyping of deletions (chromosome 1, 18 test samples)
+
+**Sites.** 21,538 deletions are called in at least 12 panel haplotypes and are at most 10 kb long; removing those whose junction cannot be told from the reference within ±300 bp (mostly in tandem repeats) leaves 16,733, of which 8,970 are carried by at least 2 panel haplotypes.
+
+**Breakpoint reads.** Each deletion has three junctions: the deletion junction (A), the reference across the left breakpoint (L) and across the right one (R), 15 bp on each side. A read is counted if one side matches exactly, the other side has at most 2 mismatches at the implied position, and it fits one allele better than the other by at least 3 mismatches. The read sequence is searched directly, independent of how an aligner represents the deletion. A first version that required 30 exact bases had a depth of only 14.2 and was biased toward "not carried"; it is discarded.
+
+**Truth.** Binomial model on A and (L+R)/2 at full depth (error 0.01, flat prior); depth ≥ 20 and posterior ≥ 0.95 is hard truth. Mean depth 19.8; 45% of the cells have hard truth. Dosage 0–4 shares: 0.795 / 0.068 / 0.012 / 0.032 / 0.093. The depth is about half of what the sequencing depth predicts; the reason is not known yet.
+
+**Calling.** The SNP model is unchanged (panel p182, read-level emission). Each deletion is attached to the SNP nearest to its centre (median distance 220 bp) and uses the state posterior there: `ride` uses no read at the deletion; `ride + reads` multiplies in the likelihood of the breakpoint reads. Where the panel allele of the deletion is unknown (missing in the panel, the 4 learned haplotypes) the deletion allele frequency of the 18 tune samples is used. The per-site baseline uses only the deletion's own reads, with the dosage frequencies of the tune samples at that deletion as prior.
+
+| Depth | Method | hard | het | recall of dosage 0–4 | mean of the 5 |
+|---|---|---|---|---|---|
+| — | prior only, no reads | 0.875 | 0.144 | — | — |
+| 2× | per site | **0.906** | 0.285 | 0.991 / 0.272 / 0.135 / 0.371 / 0.936 | 0.541 |
+| 2× | ride | 0.813 | 0.554 | 0.858 / 0.582 / 0.486 / 0.518 / 0.748 | 0.638 |
+| 2× | ride + reads | 0.833 | **0.621** | 0.870 / 0.653 / 0.537 / 0.585 / 0.778 | **0.685** |
+| 1× | per site | **0.891** | 0.207 | 0.987 / 0.194 / 0.077 / 0.284 / 0.904 | 0.489 |
+| 1× | ride | 0.810 | 0.509 | 0.862 / 0.533 / 0.446 / 0.483 / 0.731 | 0.611 |
+| 1× | ride + reads | 0.822 | **0.546** | 0.870 / 0.572 / 0.471 / 0.519 / 0.747 | **0.636** |
+
+- **The haplotype path doubles heterozygous accuracy** (2×: 0.285 → 0.621), and most of it comes from riding along; at 2× a deletion has 1.2 breakpoint reads on average.
+- **Homozygous cells get worse, so hard accuracy is below the per-site baseline**: 11.7% of true 0 are called 1, and 16.6% of true 4 are called 3. Those cells have almost no deletion reads at full depth (2% of them have one or more), so the model is wrong there, not the truth.
+- **The errors sit where the sample disagrees with the panel**: for deletions carried by one panel haplotype, recall of true 4 is 0.04; for deletions carried by 9 or more, recall of true 0 is 0.33. The posteriors are also diffuse: only 14% of the calls have a posterior of 0.9 or more (those are 0.997 accurate).
+- Next: learn the carrier probability of every deletion on every haplotype by cohort EM (including panel-missing entries and the learned haplotypes), in place of the allele frequency used now.
+
+Runs: full-depth counting about 8 min and 0.11 GB per sample; truth 6 min, 0.34 GB; calling 27 min per depth, 18 processes, 3.6 GB per process.
