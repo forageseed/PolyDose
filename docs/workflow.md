@@ -92,5 +92,5 @@ These are for 18 test samples, 281k SNPs, read-level emission and the alignment 
 | kwin alignment-free counting | prototype, validated; 0.5–2.6 points below the alignment route on whole-genome reads |
 | Cohort LD term | experimental; heterozygous accuracy at 2× 0.741 → 0.760, hard accuracy unchanged |
 | Panel from a phased VCF (PGGB, Minigraph-Cactus) | implemented: [`scripts/vcf_to_panel.py`](../scripts/vcf_to_panel.py). Checked by a round trip of the alfalfa panel (245,743 sites × 16 haplotypes, every cell identical; 10 s, 0.16 GB); not yet run on a VCF written by a graph tool |
-| Structural-variant genotyping | not implemented |
+| Structural-variant genotyping | not implemented; feasibility assessed in [sv-feasibility.md](sv-feasibility.md): flanking SNPs alone find 59% of carriers, so SVs need their own read evidence |
 | Whole-genome runs, ploidy 6 and 8 | not validated |

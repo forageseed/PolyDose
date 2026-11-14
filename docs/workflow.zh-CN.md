@@ -92,5 +92,5 @@ flowchart TD
 | kwin 免比对计数 | 原型已验证，全基因组读段上比比对路线低 0.5–2.6 个百分点 |
 | 群体 LD 项 | 试验性，2× 杂合准确率 0.741 → 0.760，总准确率不变 |
 | 从已分相 VCF（PGGB、Minigraph-Cactus）读入面板 | 已实现：[`scripts/vcf_to_panel.py`](../scripts/vcf_to_panel.py)。用苜蓿面板做了往返验证（245,743 个位点 × 16 条单倍型，全部一致；10 秒，0.16 GB）；还没有在图工具实际输出的 VCF 上跑过 |
-| 结构变异分型 | 尚未实现 |
+| 结构变异分型 | 尚未实现；可行性评估见 [sv-feasibility.zh-CN.md](sv-feasibility.zh-CN.md)：只靠侧翼 SNP 只能找回 59% 的携带者，结构变异需要自己的读段证据 |
 | 全基因组运行、六倍体和八倍体 | 尚未验证 |
