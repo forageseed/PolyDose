@@ -66,6 +66,25 @@ The cheapest design lets SVs ride along: the HMM infers from SNPs which panel ha
 - **The haplotype path doubles heterozygous accuracy** (2×: 0.285 → 0.621), and most of it comes from riding along; at 2× a deletion has 1.2 breakpoint reads on average.
 - **Homozygous cells get worse, so hard accuracy is below the per-site baseline**: 11.7% of true 0 are called 1, and 16.6% of true 4 are called 3. Those cells have almost no deletion reads at full depth (2% of them have one or more), so the model is wrong there, not the truth.
 - **The errors sit where the sample disagrees with the panel**: for deletions carried by one panel haplotype, recall of true 4 is 0.04; for deletions carried by 9 or more, recall of true 0 is 0.33. The posteriors are also diffuse: only 14% of the calls have a posterior of 0.9 or more (those are 0.997 accurate).
-- Next: learn the carrier probability of every deletion on every haplotype by cohort EM (including panel-missing entries and the learned haplotypes), in place of the allele frequency used now.
+## 5. Carrier probabilities learned by cohort EM
+
+The carrier probability of every deletion on every haplotype is learned on the 18 tune samples at full depth (deletions added as extra sites to the 280,735 SNPs; SNP rows fixed at p182; 4 iterations, 18 processes, 2.1 GB per process, 3.2 h). `unknown` learns only the entries missing in the panel and the 4 learned haplotypes; `all` also lets the known panel entries move. Test samples are never read.
+
+| Depth | Carrier probabilities | Method | hard | het | recall of dosage 0–4 |
+|---|---|---|---|---|---|
+| 2× | allele frequency (section 4) | ride + reads | 0.833 | 0.621 | 0.870 / 0.653 / 0.537 / 0.585 / 0.778 |
+| 2× | learned, unknown only | ride | 0.822 | 0.596 | 0.859 / 0.614 / 0.550 / 0.575 / 0.783 |
+| 2× | learned, unknown only | ride + reads | 0.838 | **0.650** | 0.870 / 0.678 / 0.580 / 0.618 / 0.800 |
+| 2× | learned, all | ride | 0.913 | 0.538 | 0.970 / 0.522 / 0.533 / 0.575 / 0.886 |
+| 2× | learned, all | ride + reads | **0.929** | 0.596 | 0.978 / 0.587 / 0.560 / 0.629 / 0.914 |
+| 1× | allele frequency | ride + reads | 0.822 | 0.546 | 0.870 / 0.572 / 0.471 / 0.519 / 0.747 |
+| 1× | learned, unknown only | ride + reads | 0.828 | 0.575 | 0.870 / 0.599 / 0.495 / 0.554 / 0.775 |
+| 1× | learned, all | ride + reads | **0.914** | 0.522 | 0.974 / 0.514 / 0.498 / 0.547 / 0.884 |
+
+- **Learning all entries is what matters**: hard 0.833 → 0.929 at 2×, above the per-site baseline (0.906) and above 0.85; het 0.596 is still twice the per-site value (0.285). Learning only the unknown entries adds 0.5 point.
+- **The panel's own deletion calls are the main error source**: letting the known entries move fixes most homozygous errors (recall of true 0: 0.870 → 0.978; true 4: 0.778 → 0.914). The panel deletion states from the aligner are noisy, as section 2 suggested.
+- Het is lower with `all` than with `unknown` (0.596 vs 0.650): the learned probabilities become sharper (83% below 0.1 or above 0.9), which favours homozygous calls.
+- Runs: calling 28 min (2×) and 25 min (1×), 3.6 GB per process, 18 processes.
+- Caveat: tune and test samples are disjoint, but the truth of both comes from the same breakpoint-read model.
 
 Runs: full-depth counting about 8 min and 0.11 GB per sample; truth 6 min, 0.34 GB; calling 27 min per depth, 18 processes, 3.6 GB per process.
