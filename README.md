@@ -27,7 +27,7 @@ PolyDose needs no pedigree, no prior genotype calls and no per-site allele-bias 
 Data and truth:
 - Alfalfa chromosome 1, 50,000 SNPs, a 16-haplotype panel and 18 held-out samples.
 - Reads were really downsampled from the same libraries.
-- Truth is updog on the same samples at full depth (~30×), and is independent of every compared method. The full evaluation standard is in [docs/benchmark.md](docs/benchmark.md).
+- Truth is updog on the same samples at full depth (~30×), and is independent of every compared method. The full evaluation standard is in [docs/benchmark.md](docs/benchmark.md). Check of that truth against a second caller (DeepCaller), and the effect of panel size: [docs/truth-check.md](docs/truth-check.md).
 
 Dosage accuracy (0–4) on truth calls with posterior ≥ 0.95. Balanced accuracy, the mean recall over dosage classes, is in parentheses:
 

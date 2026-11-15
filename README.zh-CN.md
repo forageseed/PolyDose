@@ -27,7 +27,7 @@ PolyDose 不需要系谱，不需要预先分型，也不需要逐位点拟合�
 数据与真值：
 - 苜蓿 1 号染色体，5 万个 SNP，16 条单倍型的面板，18 个留出样本。
 - 低深度数据从同一测序文库真实下采样得到。
-- 真值是同一样本全深度（约 30×）数据的 updog 分型，不依赖任何参评方法。完整评测标准见 [docs/benchmark.zh-CN.md](docs/benchmark.zh-CN.md)。
+- 真值是同一样本全深度（约 30×）数据的 updog 分型，不依赖任何参评方法。完整评测标准见 [docs/benchmark.zh-CN.md](docs/benchmark.zh-CN.md)。 用第二个软件（DeepCaller）核对该真值、以及面板规模的影响见 [docs/truth-check.zh-CN.md](docs/truth-check.zh-CN.md)。
 
 在后验 ≥ 0.95 的真值判型上的剂量精确率（0–4）。括号内是平衡精确率，即各剂量类别召回率的平均：
 
