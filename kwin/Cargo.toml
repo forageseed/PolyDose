@@ -1,0 +1,11 @@
+[package]
+name = "kwin"
+version = "0.2.0"
+edition = "2021"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

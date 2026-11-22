@@ -46,12 +46,39 @@ Other results:
 - At 10×, heterozygous sites (dosage 1–3) are called correctly 0.828 of the time.
 - Runtime is a few minutes and about 3 GB of memory for 18 samples per depth.
 
+## Quick start (CLI)
+
+Build `kwin` (requires Rust toolchain) and install the `polydose` Python package:
+
+```bash
+cargo build --release --manifest-path kwin/Cargo.toml
+pip install -e .
+```
+
+End-to-end joint calling from paired-end FASTQ (`samples.tsv` with `sample`, `fq1`, `fq2`):
+
+```bash
+# 1. Optional: extract panel and sites from a phased VCF
+polydose panel panel_phased.vcf.gz ref_panel
+
+# 2. End-to-end FASTQ -> kwin -> chunked cohort EM -> multi-sample VCF
+polydose run --ref ref.fa --sites ref_panel.sites.tsv --panel ref_panel.panel.tsv \
+  --samplesheet samples.tsv --work-dir work/ --out cohort.vcf.gz --ploidy 4 --threads 8
+
+# Or run step by step (count -> learn -> call), including assembly-free denovo EM:
+polydose count --ref ref.fa --sites sites.tsv --samplesheet samples.tsv --cache-dir work/cache --jobs 4 --kwin-threads 4
+polydose learn --sites sites.tsv --samplesheet samples.tsv --cache-dir work/cache --mode denovo --k-founders 16 --out work/q.tsv --threads 8
+polydose call --ref ref.fa --sites sites.tsv --samplesheet samples.tsv --cache-dir work/cache --q work/q.tsv --out cohort.vcf.gz --threads 8
+```
+
+VCF records emit cohort `INFO` (`NS`, `DP`, `AC`, `AN`, `AF`, `DR2`) and per-sample `FORMAT` (`GT:DS:GP:MP:AD:DP`).
+
 ## Roadmap
 
-- [ ] Clean command-line tools: `polydose panel`, `kwin`, `polydose call`, with VCF in and out
-- [ ] Denser SNP sets (all known SNPs instead of a subset)
-- [ ] Read-level emission: reads that span several SNPs carry phase information (prototype: accuracy 0.661 → 0.727 at 1× and 0.733 → 0.789 at 2×, see [docs/benchmark.md](docs/benchmark.md#45-development-results-1-and-2))
-- [ ] Whole-genome runs and ploidy 6 and 8
+- [x] Clean command-line tools (`polydose panel`, `count`, `learn`, `call`, `run`) with FASTQ input and multi-sample VCF output
+- [x] Denser SNP sets (all known SNPs instead of a subset)
+- [x] Read-level emission: reads that span several SNPs carry phase information (prototype: accuracy 0.661 → 0.727 at 1× and 0.733 → 0.789 at 2×, see [docs/benchmark.md](docs/benchmark.md#45-development-results-1-and-2))
+- [ ] Whole-genome benchmarks and ploidy 6 and 8 validation (multi-chromosome `kwin` and arbitrary ploidy `--ploidy` implemented)
 - [ ] Larger panels: pre-select candidate haplotypes per region
 - [ ] Benchmarks on more species and panels
 

@@ -46,12 +46,39 @@ PolyDose 不需要系谱，不需要预先分型，也不需要逐位点拟合�
 - 10× 时杂合位点（剂量 1–3）的精确率为 0.828。
 - 每个深度 18 个样本，运行几分钟，内存约 3 GB。
 
+## 快速开始（命令行）
+
+编译免比对计数器 `kwin`（需要 Rust 工具链）并安装 `polydose`：
+
+```bash
+cargo build --release --manifest-path kwin/Cargo.toml
+pip install -e .
+```
+
+从双端 FASTQ 列表（`samples.tsv`，含 `sample`、`fq1`、`fq2`）直接完成群体联合基因分型与 VCF 输出：
+
+```bash
+# 1. 可选：从已分相 VCF 提取面板和候选 SNP
+polydose panel panel_phased.vcf.gz ref_panel
+
+# 2. 一步完成 FASTQ -> kwin -> 分块群体 EM -> 多样本联合 VCF
+polydose run --ref ref.fa --sites ref_panel.sites.tsv --panel ref_panel.panel.tsv \
+  --samplesheet samples.tsv --work-dir work/ --out cohort.vcf.gz --ploidy 4 --threads 8
+
+# 或分步运行（计数 -> 学习面板 -> 联合判型），支持无参考组装的 denovo 从头学习：
+polydose count --ref ref.fa --sites sites.tsv --samplesheet samples.tsv --cache-dir work/cache --jobs 4 --kwin-threads 4
+polydose learn --sites sites.tsv --samplesheet samples.tsv --cache-dir work/cache --mode denovo --k-founders 16 --out work/q.tsv --threads 8
+polydose call --ref ref.fa --sites sites.tsv --samplesheet samples.tsv --cache-dir work/cache --q work/q.tsv --out cohort.vcf.gz --threads 8
+```
+
+输出 VCF 包含群体 `INFO`（`NS`、`DP`、`AC`、`AN`、`AF`、`DR2`）和逐样本 `FORMAT`（`GT:DS:GP:MP:AD:DP`）。
+
 ## 计划
 
-- [ ] 整理命令行工具：`polydose panel`、`kwin`、`polydose call`，输入输出支持 VCF
-- [ ] 用更密的 SNP 集（全部已知 SNP，而不是子集）
-- [ ] 读段级发射：利用一条读段跨过多个 SNP 时携带的相位信息（原型：1× 精确率 0.661 → 0.727，2× 0.733 → 0.789，见 [docs/benchmark.zh-CN.md](docs/benchmark.zh-CN.md)）
-- [ ] 全基因组运行，支持六倍体、八倍体
+- [x] 整理命令行工具（`polydose panel`、`count`、`learn`、`call`、`run`），支持 FASTQ 输入和联合 VCF 输出
+- [x] 用更密的 SNP 集（全部已知 SNP，而不是子集）
+- [x] 读段级发射：利用一条读段跨过多个 SNP 时携带的相位信息（原型：1× 精确率 0.661 → 0.727，2× 0.733 → 0.789，见 [docs/benchmark.zh-CN.md](docs/benchmark.zh-CN.md)）
+- [ ] 全基因组大队列实测与六倍体、八倍体验证（已支持多染色体 `kwin` 及任意 `--ploidy` 参数）
 - [ ] 更大的面板：按区域预选候选单倍型
 - [ ] 在更多物种和面板上评测
 
