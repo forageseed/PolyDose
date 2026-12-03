@@ -790,6 +790,63 @@ fn mass_prefix(mut weights: &mut [RankedWeight], mut cap: usize, mut target: f64
     start + weights.len().min(cap)
 }
 
+/// IEEE-754 exponents form monotonic buckets for positive weights. Bucket
+/// totals localize the cutoff, so only the boundary bucket needs partitioning
+/// by full precision weight and then by multiset ID.
+fn retention_boundary(
+    candidates: &[State], ranking: &mut Vec<RankedWeight>, capacity: usize, fraction: f64, total: f64,
+) -> (RankedWeight, usize) {
+    let mut cap = capacity;
+    let mut target = total * fraction;
+    ranking.clear();
+    if candidates.len() >= 1024 {
+        const EXPONENT_BINS: usize = 2048;
+        let exponent = |mass: f64| (mass.to_bits() >> 52) as usize & (EXPONENT_BINS - 1);
+        let mut counts = [0u32; EXPONENT_BINS];
+        let mut weight = [0.0; EXPONENT_BINS];
+        let mut highest = 0;
+        for state in candidates {
+            let bin = exponent(state.mass);
+            counts[bin] += 1;
+            weight[bin] += state.mass;
+            highest = highest.max(bin);
+        }
+        let boundary = (0..=highest).rev().find(|&bin| {
+            let count = counts[bin] as usize;
+            if count == 0 {
+                return false;
+            }
+            if count >= cap || (fraction < 1.0 && weight[bin] >= target) {
+                return true;
+            }
+            cap -= count;
+            target -= weight[bin];
+            false
+        });
+        if let Some(bin) = boundary {
+            ranking.extend(candidates.iter().filter_map(|state| {
+                (exponent(state.mass) == bin).then_some(RankedWeight { id: state.id, mass: state.mass })
+            }));
+        } else {
+            cap = capacity;
+            target = total * fraction;
+        }
+    }
+    if ranking.is_empty() {
+        ranking.extend(candidates.iter().map(|state| RankedWeight { id: state.id, mass: state.mass }));
+    }
+    let kept = if fraction < 1.0 {
+        mass_prefix(ranking, cap, target)
+    } else {
+        if ranking.len() > cap {
+            ranking.select_nth_unstable_by(cap, rank_mass);
+        }
+        ranking.len().min(cap)
+    };
+    let boundary = *ranking[..kept].iter().max_by(|a, b| rank_mass(a, b)).unwrap();
+    (boundary, capacity - cap + kept)
+}
+
 fn normalize(values: &mut [f64]) {
     let sum: f64 = values.iter().sum();
     if sum > 0.0 {
@@ -1015,17 +1072,10 @@ impl Beam<'_> {
         let mut states = if examined <= opts.capacity && opts.mass == 1.0 {
             candidates.clone()
         } else {
-            let ranking = &mut self.ranking;
-            ranking.clear();
-            ranking.extend(candidates.iter().map(|state| RankedWeight { id: state.id, mass: state.mass }));
-            let n = if opts.mass < 1.0 {
-                mass_prefix(ranking, opts.capacity, total * opts.mass)
-            } else {
-                ranking.select_nth_unstable_by(opts.capacity, rank_mass);
-                opts.capacity
-            };
-            let boundary = *ranking[..n].iter().max_by(|a, b| rank_mass(a, b)).unwrap();
-            let mut retained = Vec::with_capacity(n);
+            let (boundary, count) = retention_boundary(
+                &candidates, &mut self.ranking, opts.capacity, opts.mass, total,
+            );
+            let mut retained = Vec::with_capacity(count);
             retained.extend(candidates.iter().filter(|state| {
                 state.mass > boundary.mass || (state.mass == boundary.mass && state.id <= boundary.id)
             }));
@@ -1289,8 +1339,43 @@ mod tests {
         assert_eq!(n, 2);
         capped[..n].sort_unstable_by_key(|item| item.id);
         assert_eq!(capped[..n].iter().map(|item| item.id).collect::<Vec<_>>(), [1, 4]);
-
     }
+
+    #[test]
+    fn bucketed_retention_matches_full_sort_with_ties_and_zero_mass() {
+        for (len, all_zero) in [(1000, false), (1024, false), (3072, false), (3072, true)] {
+            let candidates: Vec<_> = (0..len).map(|i| {
+                let mass = if all_zero || i % 31 == 0 {
+                    0.0
+                } else {
+                    f64::from(1 + (i * 7) % 4) * 2.0f64.powi((i * 13 + i / 9) % 14 - 7)
+                };
+                State { id: (len - i) as u64, mass, emission: 1.0 }
+            }).collect();
+            let total: f64 = candidates.iter().map(|state| state.mass).sum();
+            let mut ordered: Vec<_> = candidates.iter().map(|state| {
+                RankedWeight { id: state.id, mass: state.mass }
+            }).collect();
+            ordered.sort_unstable_by(rank_mass);
+            let mut ranking = Vec::new();
+            for cap in [1, 7, 153, 1024, 4096] {
+                for fraction in [0.0625, 0.5, 0.9765625, 0.999, 1.0] {
+                    let mut sum = 0.0;
+                    let limit = (len as usize).min(cap);
+                    let count = if fraction == 1.0 { limit } else {
+                        ordered[..limit].iter().position(|state| {
+                            sum += state.mass;
+                            sum >= total * fraction
+                        }).map_or(limit, |idx| idx + 1)
+                    };
+                    let (boundary, kept) = retention_boundary(&candidates, &mut ranking, cap, fraction, total);
+                    assert_eq!(kept, count, "count for {len} candidates, cap {cap}, fraction {fraction}");
+                    assert_eq!(boundary.id, ordered[count - 1].id);
+                }
+            }
+        }
+    }
+
     #[test]
     fn checkpoint_replay_matches_buffered_smoothing() {
         let (sites, haps, ploidy, capacity) = (73, 5, 4, 40);
