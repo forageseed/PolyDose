@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from polydose._hmm_rust import RustHMM, rust_available
+from polydose._hmm_rust import RustHMM, rust_abi_version, rust_available
 from polydose.hmm import (
     _dosage_freq_logs,
     build_hap_membership,
@@ -12,6 +12,7 @@ from polydose.hmm import (
     call_chunk_reads,
     call_chunk_site,
     em_chunk_batch,
+    em_chunk_reads,
 )
 
 
@@ -166,3 +167,51 @@ def test_native_inconsistent_counts_retain_fragment_supported_states() -> None:
     for expected_count_likelihood in (counts_support_only_ref, no_count_support):
         post = hmm.call_reads(*reads, a, a, x, x, rho, likelihoods=expected_count_likelihood)
         np.testing.assert_allclose(post, np.array([[0.06, 0.5, 0.94]]) / 1.5, atol=1e-6)
+
+
+@pytest.mark.parametrize("ploidy", [4, 6])
+def test_fragment_em_parity_and_expected_coverage(ploidy):
+    assert rust_abi_version() == 3
+    rng = np.random.default_rng(901 + ploidy)
+    sites, haps, fragments = 137, 5, 300
+    q = rng.uniform(0.05, 0.95, (sites, haps)).astype(np.float32)
+    rho = rng.uniform(0.0, 0.06, sites).astype(np.float32)
+    frag = np.repeat(np.arange(fragments, dtype=np.uint64), 3)
+    loc = (rng.integers(sites - 2, size=fragments)[:, None] + np.arange(3)).ravel()
+    allele = rng.integers(0, 2, size=len(loc), dtype=np.uint8)
+    obs = frag, loc, allele
+    states, nt = build_states(haps, ploidy)
+    want = em_chunk_reads(*obs, q, rho, states, nt, nt.T.tocsr())
+    want_depth = np.bincount(loc, minlength=sites)
+    kernel = RustHMM(haps, ploidy)
+    order = rng.permutation(len(frag))
+    got = kernel.em_reads(*(col[order] for col in obs), q, rho)
+    for expected, observed in zip(want, got):
+        np.testing.assert_allclose(expected, observed, atol=1e-5, rtol=0.0)
+    assert np.all(got[0] <= got[1])
+    np.testing.assert_allclose(got[1].sum(1), want_depth, atol=1e-10, rtol=0.0)
+    empty = tuple(col[:0] for col in obs)
+    for arr in kernel.em_reads(*empty, q, rho):
+        np.testing.assert_array_equal(arr, np.zeros_like(q))
+
+
+def test_singleton_fragment_em_falls_back_to_count_em():
+    from polydose._inference import ChunkInference, InferenceOptions
+
+    q = np.array([[0.9, 0.1], [0.8, 0.2]], dtype=np.float32)
+    a = np.array([[1], [0]], dtype=np.float32)
+    d = np.ones_like(a)
+    rho = np.array([0.0, 0.01], dtype=np.float32)
+    inference = ChunkInference(InferenceOptions(engine="rust"), 4, 0.01, 0.05)
+    ids = np.array([5, 9], dtype=np.uint64)
+    sites, alleles = np.array([0, 1]), np.array([1, 0])
+    counts = inference.em(a, d, q, rho)
+    singletons = inference.em(a, d, q, rho, observations=[(ids, sites, alleles)])
+    for want, got in zip(counts, singletons):
+        np.testing.assert_array_equal(want, got)
+    linked = np.array([5, 5], dtype=np.uint64), sites, alleles
+    got = inference.em(a, d, q, rho, observations=[linked])
+    expect = RustHMM(2, 4).em_reads(*linked, q, rho)
+    for want, actual in zip(expect, got):
+        np.testing.assert_array_equal(want, actual)
+    assert not np.allclose(got[0], counts[0])

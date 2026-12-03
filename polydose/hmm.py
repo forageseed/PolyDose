@@ -229,6 +229,144 @@ def em_chunk_batch(
     return num, den
 
 
+def prepare_observations(obs_frag, obs_site_local, obs_allele, sites):
+    """Validate and group observations in fragment and local SNP order."""
+    frag, loc, allele = map(np.asarray, (obs_frag, obs_site_local, obs_allele))
+    if frag.ndim != 1 or not (frag.shape == loc.shape == allele.shape):
+        raise ValueError("Observation arrays must be one-dimensional and have matching lengths")
+    if frag.size > 0 and (
+        not np.issubdtype(frag.dtype, np.integer) or not np.issubdtype(loc.dtype, np.integer)
+        or np.any(frag < 0) or np.any(loc < 0) or np.any(loc >= sites) or np.any((allele != 0) & (allele != 1))
+    ):
+        raise ValueError("Observations must contain integer fragment IDs, valid site indices and 0/1 alleles")
+    frag = np.require(frag, dtype=np.uint64, requirements=("C", "A"))
+    loc = np.require(loc, dtype=np.uint64, requirements=("C", "A"))
+    allele = np.require(allele, dtype=np.uint8, requirements=("C", "A"))
+    if len(frag) > 1 and np.any(
+        (frag[1:] < frag[:-1]) | ((frag[1:] == frag[:-1]) & (loc[1:] < loc[:-1]))
+    ):
+        order = np.lexsort((loc, frag))
+        frag, loc, allele = frag[order], loc[order], allele[order]
+    return frag, loc, allele
+
+
+
+def _fragment_likelihoods(obs_frag, obs_site, obs_allele, q, read_err):
+    """Return fragment offsets, observation counts, midpoint anchors, and log likelihoods."""
+    if not len(obs_frag):
+        empty = np.empty(0, dtype=np.intp)
+        return empty, empty, empty, np.empty((0, q.shape[1]), dtype=np.float32)
+    starts = np.flatnonzero(np.r_[True, obs_frag[1:] != obs_frag[:-1]])
+    sizes = np.diff(np.r_[starts, len(obs_frag)])
+    anchors = obs_site[starts + sizes // 2]
+    copied = q[obs_site]
+    p = np.where(obs_allele[:, None] == 1, copied, 1.0 - copied)
+    lp = np.log(np.maximum(p * (1.0 - read_err) + (1.0 - p) * read_err, 1e-30))
+    return starts, sizes, anchors, np.add.reduceat(lp.astype(np.float32), starts, axis=0)
+
+
+def _fragment_emissions(sites, states, anchors, log_prob):
+    logE = np.zeros((sites, len(states)), dtype=np.float32)
+    block = max(1000, int(7.75e7 / len(states)))
+    for start in range(0, len(log_prob), block):
+        lp = log_prob[start : start + block]
+        peak = lp.max(1, keepdims=True)
+        relative = np.exp(lp - peak)
+        log_site = np.log(np.maximum(relative[:, states].mean(2), 1e-30)) + peak
+        np.add.at(logE, anchors[start : start + block], log_site)
+    logE -= logE.max(1, keepdims=True)
+    return np.exp(logE, out=logE)
+
+
+def _smooth_fragment_states(emissions, rho, NT, N, unif):
+    """Yield normalized smoothed copy-state weights from the last SNP to the first."""
+    sites, k = emissions.shape
+    alpha = np.empty_like(emissions)
+    prev = np.full(k, 1.0 / k, dtype=np.float32)
+    for t, emission in enumerate(emissions):
+        switch = float(rho[t]) if t else 0.0
+        x = emission * ((1.0 - switch) * prev + switch * ((1.0 - unif) * (NT @ prev) + unif * prev.sum() / k))
+        total = float(x.sum())
+        if total == 0.0:
+            emissions[t] = 1.0
+            x = (1.0 - switch) * prev + switch * ((1.0 - unif) * (NT @ prev) + unif * prev.sum() / k)
+            total = float(x.sum())
+        x /= total
+        alpha[t] = x
+        prev = x
+    beta = np.full(k, 1.0 / k, dtype=np.float32)
+    for t in range(sites - 1, -1, -1):
+        gamma = alpha[t] * beta
+        if not np.any(gamma > 0):
+            gamma = alpha[t].copy()
+        gamma /= float(gamma.sum())
+        yield t, gamma
+        if t:
+            switch = float(rho[t])
+            y = emissions[t] * beta
+            beta = (1.0 - switch) * y + switch * ((1.0 - unif) * (N @ y) + unif * y.sum() / k)
+            total = float(beta.sum())
+            if total > 0.0:
+                beta /= total
+            else:
+                beta.fill(1.0 / k)
+
+
+def _fragment_em_at(q, observations, starts, sizes, fragments, relative, states, gamma, read_err, num, den):
+    """Accumulate latent haplotype and true-allele responsibilities for anchored fragments."""
+    obs_site, obs_allele = observations
+    haps = q.shape[1]
+    for fragment in fragments:
+        prob = relative[fragment].astype(np.float64)
+        copies = prob[states]
+        mass = copies.sum(axis=1)
+        weights = np.divide(gamma, mass, out=np.zeros_like(mass), where=mass > 0)
+        responsibility = np.bincount(
+            states.ravel(), weights=(weights[:, None] * copies).ravel(), minlength=haps,
+        )
+        start = starts[fragment]
+        rows = slice(start, start + sizes[fragment])
+        for t, allele in zip(obs_site[rows], obs_allele[rows]):
+            q_alt = q[t].astype(np.float64)
+            alt_given = q_alt * (1.0 - read_err if allele else read_err)
+            ref_given = (1.0 - q_alt) * (read_err if allele else 1.0 - read_err)
+            scale = alt_given + ref_given
+            num[t] += responsibility * np.divide(alt_given, scale, out=q_alt, where=scale > 0)
+            den[t] += responsibility
+
+
+def em_chunk_reads(
+    obs_frag: np.ndarray,
+    obs_site_local: np.ndarray,
+    obs_allele: np.ndarray,
+    q: np.ndarray,
+    rho: np.ndarray,
+    C: np.ndarray,
+    NT: sparse.csr_matrix,
+    N: sparse.csr_matrix,
+    *,
+    read_err: float = DEFAULT_READ_ERR,
+    unif: float = DEFAULT_UNIF,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return expected ALT and total counts from latent fragment origins and alleles."""
+    obs_frag, obs_site_local, obs_allele = prepare_observations(obs_frag, obs_site_local, obs_allele, len(q))
+    starts, sizes, anchors, log_prob = _fragment_likelihoods(obs_frag, obs_site_local, obs_allele, q, read_err)
+    num = np.zeros(q.shape, dtype=np.float64)
+    den = np.zeros_like(num)
+    if not len(starts):
+        return num, den
+    emissions = _fragment_emissions(len(q), C, anchors, log_prob)
+    relative = np.exp(log_prob - log_prob.max(1, keepdims=True))
+    order = np.argsort(anchors, kind="stable")
+    bounds = np.searchsorted(anchors[order], np.arange(len(q) + 1))
+    for t, gamma in _smooth_fragment_states(emissions, rho, NT, N, unif):
+        _fragment_em_at(
+            q, (obs_site_local, obs_allele), starts, sizes, order[bounds[t] : bounds[t + 1]],
+            relative, C, gamma, read_err, num, den,
+        )
+    return num, den
+
+
 def call_chunk_reads(
     obs_frag: np.ndarray,
     obs_site_local: np.ndarray,
@@ -249,48 +387,14 @@ def call_chunk_reads(
     likelihoods: np.ndarray | None = None,
     state_posteriors: dict[int, tuple[np.ndarray, np.ndarray] | None] | None = None,
 ) -> np.ndarray:
-    """Run read-level polyploid Li-Stephens HMM on one sample over a chunk; returns (Sc, ploidy+1) posterior."""
-    sc = len(Xr_chunk)
-    kst = len(C)
-    logE = np.zeros((sc, kst), dtype=np.float32)
-
-    if len(obs_frag) > 0:
-        starts = np.flatnonzero(np.r_[True, obs_frag[1:] != obs_frag[:-1]])
-        nobs = np.diff(np.r_[starts, len(obs_frag)])
-        anc = obs_site_local[starts + nobs // 2]
-        x = np.where(obs_allele[:, None] == 1, Xr_chunk[obs_site_local], 1.0 - Xr_chunk[obs_site_local])
-        lp = np.log(np.maximum(x * (1.0 - read_err) + (1.0 - x) * read_err, 1e-30)).astype(np.float32)
-        del x
-        logR = np.add.reduceat(lp, starts, axis=0)
-        del lp
-        blk = max(1000, int(7.75e7 / kst))
-        for c0 in range(0, len(logR), blk):
-            r = logR[c0 : c0 + blk]
-            m = r.max(1, keepdims=True)
-            Rn = np.exp(r - m)
-            np.add.at(logE, anc[c0 : c0 + blk], np.log(np.maximum(Rn[:, C].mean(2), 1e-30)) + m)
-
-    logE -= logE.max(1, keepdims=True)
-    E = np.exp(logE, out=logE)
-
+    """Smooth copy states from fragments and condition site dosage on the counts."""
+    _, _, anchors, log_prob = _fragment_likelihoods(
+        obs_frag, obs_site_local, obs_allele, Xr_chunk, read_err,
+    )
+    emissions = _fragment_emissions(len(Xr_chunk), C, anchors, log_prob)
     lf, l1f = _dosage_freq_logs(ploidy, seq_err)
-    alpha = np.empty((sc, kst), dtype=np.float32)
-    prev = None
-    for t in range(sc):
-        r_ = float(rho_chunk[t])
-        if prev is None:
-            x = E[t] / kst
-        else:
-            x = E[t] * ((1.0 - r_) * prev + r_ * ((1.0 - unif) * (NT @ prev) + unif * prev.sum() / kst))
-        x /= max(float(x.sum()), 1e-30)
-        alpha[t] = x
-        prev = x
-
-    post = np.empty((sc, ploidy + 1), dtype=np.float32)
-    beta = np.ones(kst, dtype=np.float32) / kst
-    for t in range(sc - 1, -1, -1):
-        g = alpha[t] * beta
-        g /= max(float(g.sum()), 1e-30)
+    post = np.empty((len(Xs_chunk), ploidy + 1), dtype=np.float32)
+    for t, g in _smooth_fragment_states(emissions, rho_chunk, NT, N, unif):
         if state_posteriors is not None and t in state_posteriors:
             state_posteriors[t] = (C, g)
         if likelihoods is None:
@@ -305,11 +409,6 @@ def call_chunk_reads(
         cond /= np.maximum(cond.sum(1, keepdims=True), 1e-30)
         pdist = g @ cond
         post[t] = pdist / max(float(pdist.sum()), 1e-30)
-        if t > 0:
-            r_ = float(rho_chunk[t])
-            y = E[t] * beta
-            beta = (1.0 - r_) * y + r_ * ((1.0 - unif) * (N @ y) + unif * y.sum() / kst)
-            beta /= max(float(beta.sum()), 1e-30)
     return post
 
 

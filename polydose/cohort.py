@@ -14,7 +14,7 @@ from typing import Sequence
 import numpy as np
 
 from . import __version__
-from ._inference import ChunkInference, InferenceOptions, StatePosteriors
+from ._inference import ChunkInference, InferenceOptions, Observations, StatePosteriors
 from .emission import EmissionParams, cap_depth, dosage_likelihoods, estimate_emission_params, fit_copy_mismatch
 from .hmm import (
     DEFAULT_LAM,
@@ -272,13 +272,38 @@ def _init_em_worker(
     _EM_CTX["inference"] = inference
 
 
-def _run_em_task(
-    args: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, int, int, np.ndarray | None],
-) -> tuple[int, int, np.ndarray, np.ndarray]:
-    alt_b, depth_b, q_chunk, rho_chunk, core_s0, core_s1, core_off, median_depth = args
+def _load_window_observations(path: Path | str | None, lo: int, hi: int) -> Observations | None:
+    if path is None:
+        return None
+    with np.load(path) as data:
+        site = data["site"]
+        keep = (site >= lo) & (site < hi)
+        return data["frag"][keep], (site[keep] - lo).astype(np.int64), data["allele"][keep]
+
+
+@dataclasses.dataclass
+class _EmTask:
+    alt: np.ndarray
+    depth: np.ndarray
+    q: np.ndarray
+    rho: np.ndarray
+    core: tuple[int, int]
+    extended: tuple[int, int]
+    median_depth: np.ndarray | None
+    obs_paths: Sequence[Path | None] | None
+
+
+def _run_em_task(task: _EmTask) -> tuple[int, int, np.ndarray, np.ndarray]:
     inference = _EM_CTX["inference"]
-    num, den = inference.em(alt_b, depth_b, q_chunk, rho_chunk, median_depth=median_depth)
-    core = slice(core_off, core_off + core_s1 - core_s0)
+    observations = None if task.obs_paths is None else [
+        _load_window_observations(path, *task.extended) for path in task.obs_paths
+    ]
+    num, den = inference.em(
+        task.alt, task.depth, task.q, task.rho, median_depth=task.median_depth, observations=observations,
+    )
+    core_s0, core_s1 = task.core
+    origin = task.extended[0]
+    core = slice(core_s0 - origin, core_s1 - origin)
     return core_s0, core_s1, num[core], den[core]
 
 
@@ -320,7 +345,6 @@ def _run_call_batch(task: _CallTask) -> list[tuple[int, np.ndarray, np.ndarray, 
     panel_haps = inference.options.panel_haps(Xs_chunk.shape[1], inference.ploidy)
     backend = inference.options.backend(panel_haps, inference.ploidy)
     individual = inference.needs_sample_selection(Xs_chunk.shape[1]) or (bool(task.state_sites) and backend == "python")
-    keep_obs = backend != "beam"
     results = []
     site_only: list[tuple[int, np.ndarray, np.ndarray, float | None]] = []
     for j, (s_idx, c_path, o_path) in enumerate(zip(task.sample_indices, task.counts_paths, task.obs_paths)):
@@ -328,14 +352,7 @@ def _run_call_batch(task: _CallTask) -> list[tuple[int, np.ndarray, np.ndarray, 
             ref_ext = cd["ref"][ext_s0:ext_s1]
             alt_ext = cd["alt"][ext_s0:ext_s1]
         med = None if task.median_depths is None else task.median_depths[j]
-        obs = None
-        if o_path is not None and keep_obs:
-            with np.load(o_path) as od:
-                frag = od["frag"]
-                site = od["site"]
-                allele = od["allele"]
-            mask = (site >= ext_s0) & (site < ext_s1)
-            obs = (frag[mask], (site[mask] - ext_s0).astype(np.int64), allele[mask])
+        obs = _load_window_observations(o_path, ext_s0, ext_s1)
         if obs is None and not individual:
             site_only.append((s_idx, ref_ext, alt_ext, med))
             continue
@@ -588,6 +605,8 @@ def fit_cohort_panel(
     s_total = len(sites)
     em_samples = _select_em_samples(sample_names, cache_map, em_max_samples)
     em_paths = [cache_map[name][0] for name in em_samples]
+    obs_paths = [cache_map[name][1] for name in em_samples]
+    fragment_samples = sum(path is not None for path in obs_paths)
     inference = ChunkInference(inference_options or InferenceOptions(), ploidy, seq_err, unif)
     ratio = inference.options.max_depth_ratio
     medians = None if ratio is None else np.empty(len(em_paths))
@@ -670,9 +689,10 @@ def fit_cohort_panel(
         backend,
     )
     logger.info(
-        "[em] Params: threads=%d, batch_size=%d | free_share=%.3f | emission=%s (rho=%.4f, ref_bias=%.4f)%s%s",
+        "[em] Params: threads=%d, batch_size=%d | fragment_samples=%d | free_share=%.3f | emission=%s (rho=%.4f, ref_bias=%.4f)%s%s",
         nproc,
         batch_size,
+        fragment_samples,
         float(free.mean()),
         em_params.model,
         em_params.rho,
@@ -706,18 +726,17 @@ def fit_cohort_panel(
             den = np.zeros((s_total, k), dtype=np.float64)
             for ext_s0, ext_s1, core_s0, core_s1, rho_c in chrom_chunks:
                 alt_c, dp_c = _load_counts_slice(em_paths, ext_s0, ext_s1)
-                core_off = core_s0 - ext_s0
                 q_c = q[ext_s0:ext_s1]
                 tasks = [
-                    (
-                        alt_c[:, c : c + batch_size],
-                        dp_c[:, c : c + batch_size],
-                        q_c,
-                        rho_c,
-                        core_s0,
-                        core_s1,
-                        core_off,
-                        None if medians is None else medians[c : c + batch_size],
+                    _EmTask(
+                        alt=alt_c[:, c : c + batch_size],
+                        depth=dp_c[:, c : c + batch_size],
+                        q=q_c,
+                        rho=rho_c,
+                        core=(core_s0, core_s1),
+                        extended=(ext_s0, ext_s1),
+                        median_depth=None if medians is None else medians[c : c + batch_size],
+                        obs_paths=obs_paths[c : c + batch_size] if fragment_samples else None,
                     )
                     for c in cols
                 ]
@@ -778,6 +797,7 @@ def fit_cohort_panel(
             "mode": mode,
             "samples": len(sample_names),
             "em_samples": len(em_samples),
+            "fragment_samples": fragment_samples,
             "sites": s_total,
             "chroms": len(sites.chroms),
             "ploidy": ploidy,
@@ -959,11 +979,11 @@ def joint_call_cohort(
         if sv_panel.shape != (len(sv_sites), k):
             raise ValueError("SV carrier matrix must match the SV rows and SNP panel haplotypes")
         # Limit the number of copy-state posterior rows buffered across the whole cohort.
-        retained_states = min(window_states, inference.options.beam_capacity) if backend == "beam" else window_states
+        retained_states = min(window_states, inference.options.beam_capacity) if inference.options.use_beam(local_haps, ploidy) else window_states
         target_anchors = max(16, 16_000_000 // (max(1, n_samples) * retained_states))
     counts_all = [str(path) for path in counts_paths]
     obs_all = [str(cache_map[name][1]) if cache_map[name][1] is not None else None for name in sample_names]
-    fragment_samples = sum(path is not None for path in obs_all) if backend != "beam" else 0
+    fragment_samples = sum(path is not None for path in obs_all)
     prep_s = time.perf_counter() - t_start
 
     em_p = inference.options.emission

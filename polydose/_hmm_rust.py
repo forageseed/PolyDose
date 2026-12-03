@@ -11,18 +11,23 @@ from typing import Sequence
 
 import numpy as np
 
-from .hmm import DEFAULT_READ_ERR, DEFAULT_SEQ_ERR, DEFAULT_UNIF, _dosage_freq_logs, num_states
+from .hmm import (
+    DEFAULT_READ_ERR, DEFAULT_SEQ_ERR, DEFAULT_UNIF, _dosage_freq_logs, num_states, prepare_observations,
+)
 
-_ABI = 2
+_ABI = 3
 _PTR = ctypes.c_void_p
 _SIZE = ctypes.c_size_t
 _FLOAT = ctypes.c_float
+_DOUBLE = ctypes.c_double
+_BYTE = ctypes.c_uint8
 
 
 def _configure(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.pd_hmm_abi_version.argtypes = []
     lib.pd_hmm_abi_version.restype = ctypes.c_uint32
-    if lib.pd_hmm_abi_version() != _ABI:
+    abi = lib.pd_hmm_abi_version()
+    if abi not in (2, _ABI):
         raise OSError(f"Incompatible PolyDose Rust HMM ABI in {lib._name}")
     lib.pd_hmm_create.argtypes = [_SIZE, _SIZE]
     lib.pd_hmm_create.restype = _PTR
@@ -40,6 +45,17 @@ def _configure(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     for method in (lib.pd_hmm_site, lib.pd_hmm_em, lib.pd_hmm_reads):
         method.restype = ctypes.c_int
+    if abi >= 3:
+        lib.pd_hmm_em_reads.argtypes = [
+            _PTR, _SIZE, _SIZE, _PTR, _PTR, _PTR, _PTR, _PTR, _FLOAT, _FLOAT, _PTR, _PTR,
+        ]
+        lib.pd_hmm_em_reads.restype = ctypes.c_int
+        lib.pd_hmm_pruned.argtypes = [
+            _SIZE, _SIZE, _SIZE, _SIZE, _SIZE, _DOUBLE, _DOUBLE, _SIZE,
+            _PTR, _PTR, _PTR, _PTR, _PTR, _PTR, _PTR, _FLOAT, _SIZE, _PTR, _PTR, _PTR, _PTR,
+            _PTR, _BYTE, _PTR, _PTR, _SIZE, _PTR, _PTR, _PTR, _PTR, _PTR,
+        ]
+        lib.pd_hmm_pruned.restype = ctypes.c_int
     return lib
 
 
@@ -279,17 +295,7 @@ class RustHMM:
         x_read = _probability_array(xr, (sites, self._haps), "xr")
         x_site = _probability_array(xs, (sites, self._haps), "xs")
         switching = _probability_array(rho, (sites,), "rho")
-        frag, loc, allele = map(np.asarray, (obs_frag, obs_site_local, obs_allele))
-        if frag.ndim != 1 or not (frag.shape == loc.shape == allele.shape):
-            raise ValueError("Observation arrays must be one-dimensional and have matching lengths")
-        if frag.size > 0 and (
-            not np.issubdtype(frag.dtype, np.integer) or not np.issubdtype(loc.dtype, np.integer)
-            or np.any(loc < 0) or np.any(loc >= sites) or np.any((allele != 0) & (allele != 1))
-        ):
-            raise ValueError("Observations must contain integer fragment IDs, valid site indices and 0/1 alleles")
-        frag = _array(frag, frag.shape, "obs_frag", dtype=np.uint64)
-        loc = _array(loc, frag.shape, "obs_site_local", dtype=np.uint64)
-        allele = _array(allele, frag.shape, "obs_allele", dtype=np.uint8)
+        frag, loc, allele = prepare_observations(obs_frag, obs_site_local, obs_allele, sites)
         given = None
         if likelihoods is not None:
             likelihoods = np.asarray(likelihoods)
@@ -310,3 +316,162 @@ class RustHMM:
         if anchor_sites is not None:
             return out, smoothed[0] if restore is None else smoothed[0, restore, :]
         return out
+
+    def em_reads(
+        self,
+        obs_frag: np.ndarray,
+        obs_site_local: np.ndarray,
+        obs_allele: np.ndarray,
+        q: np.ndarray,
+        rho: np.ndarray,
+        *,
+        read_err: float = DEFAULT_READ_ERR,
+        unif: float = DEFAULT_UNIF,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return expected ALT and total counts from latent fragment origins and alleles."""
+        if self._lib.pd_hmm_abi_version() < 3:
+            raise RuntimeError("Fragment EM requires the PolyDose Rust HMM ABI 3")
+        switching = np.asarray(rho)
+        if switching.ndim != 1:
+            raise ValueError("rho must be one-dimensional")
+        sites = len(switching)
+        panel = _probability_array(q, (sites, self._haps), "q")
+        switching = _probability_array(switching, (sites,), "rho")
+        frag, loc, allele = prepare_observations(obs_frag, obs_site_local, obs_allele, sites)
+        num = np.empty(panel.shape, dtype=np.float64)
+        den = np.empty_like(num)
+        _checked(self._lib.pd_hmm_em_reads(
+            self._handle, sites, frag.size, _ptr(frag), _ptr(loc), _ptr(allele), _ptr(panel), _ptr(switching),
+            _probability(read_err, "read_err"), _probability(unif, "unif"), _ptr(num), _ptr(den),
+        ), "fragment EM")
+        return num, den
+
+
+def call_rust_beam(
+    alt: np.ndarray,
+    depth: np.ndarray,
+    xs: np.ndarray,
+    rho: np.ndarray,
+    ploidy: int,
+    *,
+    seq_err: float = DEFAULT_SEQ_ERR,
+    unif: float = DEFAULT_UNIF,
+    beam_max_states: int = 4096,
+    beam_mass: float = 0.999,
+    likelihoods: np.ndarray | None = None,
+    obs: tuple[np.ndarray, np.ndarray, np.ndarray] | Sequence[tuple[np.ndarray, ...] | None] | None = None,
+    xr: np.ndarray | None = None,
+    read_err: float = DEFAULT_READ_ERR,
+    threads: int = 1,
+    stats: dict | Sequence[dict] | None = None,
+    state_posteriors: dict | Sequence[dict] | None = None,
+    collect_em: bool = False,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return active-state posteriors for counts of shape [S] or [S,B].
+
+    In a batch, provide a sequence of fragment observations (or None) and
+    optional stat and SV mappings in sample order. All SV mappings request
+    the same local positions. Rayon schedules independent samples. EM
+    sufficient statistics are summed across samples.
+    """
+    from .hmm_pruned import _site_likelihoods
+
+    lib = _load_library(os.getenv("POLYDOSE_HMM_LIB"))
+    if lib.pd_hmm_abi_version() < 3:
+        raise RuntimeError("Native beam inference requires the PolyDose Rust HMM ABI 3")
+    panel = np.require(xs, dtype=np.float32, requirements=("C", "A"))
+    if panel.ndim != 2 or not panel.shape[1] or int(ploidy) != ploidy or ploidy <= 0:
+        raise ValueError("xs must have shape [S,H] with positive H and ploidy")
+    sites, haps = panel.shape
+    ploidy = int(ploidy)
+    if haps > 1 and ploidy * (haps - 1).bit_length() > 64:
+        raise ValueError("Beam state encoding exceeds 64 bits; use fewer candidate haplotypes")
+    if beam_max_states < 1 or int(beam_max_states) != beam_max_states or not 0.0 < beam_mass <= 1.0:
+        raise ValueError("beam_max_states must be positive and beam_mass must be in (0, 1]")
+    panel = _probability_array(panel, (sites, haps), "xs")
+    switching = _probability_array(rho, (sites,), "rho")
+    a, d = np.asarray(alt), np.asarray(depth)
+    single = a.ndim == 1
+    if a.ndim not in (1, 2) or a.shape != d.shape or a.shape[0] != sites:
+        raise ValueError("Counts must have matching [S] or [S,B] shapes")
+    batch = 1 if single else a.shape[1]
+    a = _array(a.reshape(sites, batch).T, (batch, sites), "alt", dtype=np.float64)
+    d = _array(d.reshape(sites, batch).T, (batch, sites), "depth", dtype=np.float64)
+    if not np.all(np.isfinite(a) & np.isfinite(d) & (a >= 0.0) & (a <= d)):
+        raise ValueError("Counts must be finite, with 0 <= alt <= depth")
+    shape = (sites, ploidy + 1)
+    if likelihoods is None:
+        err = _probability(seq_err, "seq_err")
+        like = np.empty((batch, *shape), dtype=np.float64)
+        for i in range(batch):
+            like[i] = _site_likelihoods(a[i], d[i], ploidy, err)
+    else:
+        like = _array(likelihoods, shape if single else (*shape, batch), "likelihoods", dtype=np.float64)
+        if not np.all(np.isfinite(like) & (like >= 0.0)):
+            raise ValueError("likelihoods must be nonnegative and finite")
+        like = np.ascontiguousarray(np.moveaxis(like.reshape(*shape, batch), 2, 0))
+    like = np.maximum(like, np.finfo(np.float64).tiny)
+
+    observations = [obs] if single else ([None] * batch if obs is None else obs)
+    if len(observations) != batch:
+        raise ValueError("Expected one observation tuple per sample")
+    xr = _probability_array(panel if xr is None else xr, (sites, haps), "xr")
+    read_modes = np.asarray([int(row is not None) for row in observations], dtype=np.uint8)
+    prepared = [prepare_observations(*row, sites) if row is not None else None for row in observations]
+    lengths = [0 if row is None else len(row[0]) for row in prepared]
+    offsets = np.cumsum([0, *lengths], dtype=np.uintp)
+    active = [row for row in prepared if row is not None]
+    observations = []
+    for j, dtype in enumerate((np.uint64, np.uint64, np.uint8)):
+        observations.append(np.concatenate([row[j] for row in active]) if active else np.empty(0, dtype=dtype))
+    frag, loc, allele = observations
+
+    anchors = np.empty(0, dtype=np.uintp)
+    mappings = [state_posteriors] if single else state_posteriors
+    if mappings is not None and any(mapping is not None for mapping in mappings):
+        if len(mappings) != batch or any(mapping is None for mapping in mappings):
+            raise ValueError("Expected one anchor mapping per sample")
+        keys = np.asarray(tuple(mappings[0]))
+        if keys.size and (
+            not np.issubdtype(keys.dtype, np.integer) or np.any((keys < 0) | (keys >= sites))
+        ):
+            raise ValueError("state_posterior keys must be valid local site indices")
+        anchors = np.sort(keys.astype(np.uintp))
+        if any(set(mapping) != set(anchors) for mapping in mappings):
+            raise ValueError("Batched anchor mappings must request the same sites")
+    total = num_states(haps, ploidy)
+    capacity = min(int(beam_max_states), total)
+    codes = np.empty((batch, len(anchors), capacity), dtype=np.uint64)
+    weights = np.empty(codes.shape, dtype=np.float64)
+    sizes = np.empty(codes.shape[:2], dtype=np.uintp)
+    raw_stats = np.empty((batch, 4), dtype=np.float64)
+    posterior = np.empty((batch, *shape), dtype=np.float32)
+    em = (0, None, None)
+    if collect_em:
+        num = np.empty((batch, *panel.shape), dtype=np.float64)
+        den = np.empty_like(num)
+        em = (1, _ptr(num), _ptr(den))
+    _checked(lib.pd_hmm_pruned(
+        sites, haps, ploidy, batch, capacity, beam_mass, _probability(unif, "unif"), max(1, int(threads)),
+        _ptr(a), _ptr(d), _ptr(panel), _ptr(switching), _ptr(like), _ptr(read_modes), _ptr(xr),
+        _probability(read_err, "read_err"), len(frag), _ptr(offsets), _ptr(frag), _ptr(loc), _ptr(allele),
+        _ptr(posterior), *em, len(anchors), _ptr(anchors), _ptr(codes), _ptr(weights), _ptr(sizes), _ptr(raw_stats),
+    ), "beam inference")
+    if len(anchors):
+        bits = max(1, (haps - 1).bit_length())
+        shifts = np.arange(ploidy, dtype=np.uint64) * bits
+        mask = np.uint64((1 << bits) - 1)
+        for sample, mapping in enumerate(mappings):
+            for i, t in enumerate(anchors):
+                size = int(sizes[sample, i])
+                states = ((codes[sample, i, :size, None] >> shifts) & mask).astype(np.intp)
+                mapping[int(t)] = (states, weights[sample, i, :size].copy())
+    if stats is not None:
+        destinations = [stats] if single else stats
+        if len(destinations) != batch:
+            raise ValueError("Expected one stats mapping per sample")
+        for dest, (peak, mean, candidates, retained) in zip(destinations, raw_stats):
+            dest.update(total_states=total, peak_states=int(peak), mean_states=float(mean),
+                        peak_candidates=int(candidates), min_retained_mass=float(retained))
+    posterior = posterior[0] if single else np.moveaxis(posterior, 0, 2)
+    return (posterior, num.sum(0), den.sum(0)) if collect_em else posterior

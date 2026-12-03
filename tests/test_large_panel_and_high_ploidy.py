@@ -109,3 +109,124 @@ def test_pruned_external_likelihood_and_extreme_depth_are_finite():
     post = call_chunk_pruned(alt, depth, panel, rho, 2, likelihoods=external)
     np.testing.assert_array_equal(post, np.eye(3)[[0, 2, 0]])
     np.testing.assert_array_equal(call_chunk_pruned(alt, depth, panel, rho, 2), post)
+
+
+@pytest.mark.parametrize(("h", "ploidy"), [(16, 6), (12, 8)])
+@pytest.mark.parametrize("read_mode", [False, True])
+def test_rust_beam_matches_python_for_robust_likelihood_and_sv_anchors(h, ploidy, read_mode):
+    from polydose._hmm_rust import call_rust_beam
+    from polydose.emission import EmissionParams, count_evidence
+
+    rng = np.random.default_rng(69704 + ploidy)
+    sites = 80
+    read_panel = rng.integers(0, 2, (sites, h)).astype(np.float32)
+    selected = rng.integers(h, size=ploidy)
+    truth = read_panel[:, selected].sum(1) / ploidy
+    depth = rng.poisson(2.0, sites)
+    alt = rng.binomial(depth, 0.01 + 0.98 * truth)
+    q = read_panel * 0.96 + 0.02
+    rho = np.full(sites, 0.001, dtype=np.float32)
+    rho[4] = 1.0
+    rho[7] = 0.0
+    a, d, like = count_evidence(
+        alt, depth, ploidy, params=EmissionParams("betabinom", 0.05, 0.93), max_depth_ratio=2.0,
+    )
+    obs = None
+    if read_mode:
+        starts = rng.integers(sites - 4, size=40)
+        loc = (starts[:, None] + np.arange(4)).ravel()
+        origins = np.repeat(rng.choice(selected, size=len(starts)), 4)
+        obs = np.repeat(np.arange(len(starts)), 4), loc, read_panel[loc, origins].astype(np.uint8)
+    ref_states = dict.fromkeys((sites - 1, 0, 24))
+    native_states = dict.fromkeys(ref_states)
+    args = (a, d, q, rho, ploidy)
+    kwargs = dict(obs=obs, xr=read_panel, likelihoods=like, beam_max_states=384, collect_em=True)
+    ref = call_chunk_pruned(*args, state_posteriors=ref_states, **kwargs)
+    got = call_rust_beam(*args, state_posteriors=native_states, threads=2, **kwargs)
+    for left, right in zip(ref, got):
+        np.testing.assert_allclose(left, right, atol=1e-5, rtol=0.0)
+    np.testing.assert_allclose(got[0].sum(1), 1.0, atol=1e-6)
+    for site in ref_states:
+        want_states, want_weights = ref_states[site]
+        states, weights = native_states[site]
+        np.testing.assert_array_equal(want_states, states)
+        np.testing.assert_allclose(want_weights, weights, atol=1e-5, rtol=0.0)
+        np.testing.assert_allclose(weights.sum(), 1.0, atol=1e-12, rtol=0.0)
+
+
+
+def test_native_beam_rayon_batch_matches_serial_calls():
+    from polydose._hmm_rust import call_rust_beam
+
+    rng = np.random.default_rng(9937)
+    sites, haps, ploidy = 40, 9, 6
+    xr = rng.integers(0, 2, (sites, haps)).astype(np.float32)
+    q = 0.1 + 0.8 * xr
+    alt = rng.poisson(1.0, (sites, 3))
+    depth = alt + rng.poisson(1.0, (sites, 3))
+    rho = rng.uniform(0.001, 0.01, sites).astype(np.float32)
+    obs = [
+        None,
+        (np.repeat(np.arange(24), 3), rng.integers(sites, size=72), rng.integers(2, size=72)),
+        tuple(np.empty(0, dtype=np.int64) for _ in range(3)),
+    ]
+    anchors = [dict.fromkeys((0, 26, sites - 1)) for _ in obs]
+    kwargs = dict(xr=xr, beam_max_states=128, collect_em=True)
+    batch = call_rust_beam(alt, depth, q, rho, ploidy, obs=obs, state_posteriors=anchors, threads=3, **kwargs)
+    singles = []
+    for i, r in enumerate(obs):
+        local = dict.fromkeys(anchors[i])
+        prediction = call_rust_beam(alt[:, i], depth[:, i], q, rho, ploidy, obs=r, state_posteriors=local, **kwargs)
+        singles.append(prediction)
+        for site in local:
+            for left, right in zip(local[site], anchors[i][site]):
+                np.testing.assert_array_equal(left, right)
+    np.testing.assert_array_equal(batch[0], np.stack([x[0] for x in singles], axis=2))
+    for stat in (1, 2):
+        np.testing.assert_array_equal(batch[stat], np.stack([x[stat] for x in singles]).sum(0))
+
+
+def test_native_beam_stays_bounded_for_large_state_spaces():
+    from polydose._hmm_rust import call_rust_beam
+
+    rng = np.random.default_rng(1943)
+    sites, haps, ploidy = 20, 32, 8
+    q = rng.uniform(0.04, 0.96, size=(sites, haps)).astype(np.float32)
+    d = rng.poisson(2, sites)
+    a = rng.binomial(d, 0.32)
+    rho = np.full(sites, 0.013, dtype=np.float32)
+    ref_stats, got_stats = {}, {}
+    args = (a, d, q, rho, ploidy)
+    want = call_chunk_pruned(*args, beam_max_states=32, stats=ref_stats)
+    got = call_rust_beam(*args, beam_max_states=32, stats=got_stats)
+    np.testing.assert_allclose(want, got, atol=1e-5, rtol=0.0)
+    assert got_stats["total_states"] > 10_000_000
+    assert got_stats["peak_states"] <= 32
+    assert got_stats["peak_candidates"] < 32 * haps * ploidy + haps * ploidy
+
+
+def test_beam_depth_guard_keeps_remaining_linked_observations():
+    from polydose._inference import ChunkInference, InferenceOptions
+    from polydose.emission import EmissionParams
+
+    rng = np.random.default_rng(1031)
+    sites, haps, ploidy = 30, 10, 6
+    xr = rng.integers(0, 2, (sites, haps)).astype(np.float32)
+    xs = 0.03 + 0.94 * xr
+    alt = np.ones(sites)
+    depth = 2 * alt
+    rho = np.full(sites, 0.01, dtype=np.float32)
+    alt[4], depth[4] = 1, 30
+    options = InferenceOptions(
+        engine="rust", beam_max_states=192, max_depth_ratio=2.0,
+        emission=EmissionParams("betabinom", 0.08, 1.05),
+    )
+    assert options.backend(haps, ploidy) == "beam-rust"
+    infer = ChunkInference(options, ploidy, 0.01, 0.05)
+    obs = np.array([1, 1, 1]), np.array([2, 4, 7]), np.array([0, 1, 1])
+    keep = obs[1] != 4
+    post = infer.call_sample(alt, depth, xr, xs, rho, obs=obs, median_depth=2)
+    masked = infer.call_sample(alt, depth, xr, xs, rho, obs=tuple(x[keep] for x in obs), median_depth=2)
+    count = infer.call_sample(alt, depth, xr, xs, rho, median_depth=2)
+    np.testing.assert_array_equal(post, masked)
+    assert np.max(np.abs(post - count)) > 1e-3

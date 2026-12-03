@@ -9,6 +9,7 @@ from functools import lru_cache
 import numpy as np
 from scipy.special import xlogy
 
+from .hmm import DEFAULT_READ_ERR, _fragment_em_at, _fragment_likelihoods, prepare_observations
 from .panel_select import _fit_copy_state, _window_geometry
 
 _MIN_LIKELIHOOD = np.finfo(np.float64).tiny
@@ -286,6 +287,9 @@ def call_chunk_pruned(
     beam_max_states: int = 4096,
     beam_mass: float = 0.999,
     likelihoods: np.ndarray | None = None,
+    obs: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+    xr: np.ndarray | None = None,
+    read_err: float = DEFAULT_READ_ERR,
     stats: dict | None = None,
     state_posteriors: dict[int, tuple[np.ndarray, np.ndarray] | None] | None = None,
     collect_em: bool = False,
@@ -297,7 +301,8 @@ def call_chunk_pruned(
     states, including guided proposals, without enumerating the full graph.
     Beam mass is measured relative to the states considered at that site. With
     a restrictive beam, the omitted mass and paths make this an approximation.
-    On long chunks, a bounded collection of checkpoints replaces per-site
+    When fragments are supplied they drive the copy path and count likelihoods
+    condition the dosage at each SNP. On long chunks, a bounded collection of checkpoints replaces per-site
     forward frames, which are replayed a block at a time during smoothing.
     """
     q = np.asarray(xs, dtype=np.float64)
@@ -335,6 +340,18 @@ def call_chunk_pruned(
     if not s:
         return (posterior, num, den) if collect_em else posterior
 
+    if obs is not None:
+        frag, loc, allele = prepare_observations(*obs, s)
+        read_panel = np.asarray(xs if xr is None else xr, dtype=np.float32)
+        if read_panel.shape != q.shape or not np.all((read_panel >= 0.0) & (read_panel <= 1.0)):
+            raise ValueError("xr must match xs and contain probabilities in [0,1]")
+        if not 0.0 <= read_err <= 1.0:
+            raise ValueError("read_err must be in [0,1]")
+        starts_read, sizes, anchors, log_prob = _fragment_likelihoods(frag, loc, allele, read_panel, read_err)
+        relative = np.exp(log_prob - log_prob.max(1, keepdims=True)).astype(np.float64)
+        read_order = np.argsort(anchors, kind="stable")
+        bounds = np.searchsorted(anchors[read_order], np.arange(s + 1))
+
     codec = _StateCodec(h, ploidy)
     capacity = min(beam_max_states, total)
     if total <= capacity:
@@ -352,9 +369,15 @@ def call_chunk_pruned(
         else:
             guide = proposals[min(t // _GUIDE_WIDTH, len(proposals) - 1)]
             codes, predict = _predict(previous, codec, switch[t], unif, total, guide)
-        emission = _Dosage(q[t], likelihood[t], ploidy).evaluate(codec.unpack(codes))
-        emission /= max(float(emission.max()), _MIN_LIKELIHOOD)
-        # Read likelihoods are only defined up to a site-wise constant.
+        states = codec.unpack(codes)
+        if obs is None:
+            emission = _Dosage(q[t], likelihood[t], ploidy).evaluate(states)
+            emission /= max(float(emission.max()), _MIN_LIKELIHOOD)
+        else:
+            at = read_order[bounds[t] : bounds[t + 1]]
+            mixture = np.maximum(relative[at][:, states].mean(2), 1e-30)
+            log_emission = np.log(mixture).sum(axis=0)
+            emission = np.exp(log_emission - log_emission.max())
         weight = predict * emission
         keep, retained = _retain(weight, capacity, beam_mass)
         return _Frame(codes[keep], _normalize(weight[keep]), emission[keep]), len(codes), retained
@@ -398,7 +421,12 @@ def call_chunk_pruned(
             posterior[t] = _Dosage(q[t], likelihood[t], ploidy).posterior(states, gamma)
             if state_posteriors is not None and t in state_posteriors:
                 state_posteriors[t] = (states, gamma)
-            if num is not None:
+            if num is not None and obs is not None:
+                _fragment_em_at(
+                    read_panel, (loc, allele), starts_read, sizes, read_order[bounds[t] : bounds[t + 1]],
+                    relative, states, gamma, read_err, num, den,
+                )
+            elif num is not None:
                 hap = np.bincount(states.ravel(), weights=np.repeat(gamma, ploidy), minlength=h) / ploidy
                 wa, wr = hap * q[t], hap * (1.0 - q[t])
                 num[t] = alt[t] * wa / max(float(wa.sum()), 1e-30)
