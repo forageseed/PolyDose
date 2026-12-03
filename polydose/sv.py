@@ -9,6 +9,7 @@ import hashlib
 import os
 import subprocess
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 from typing import Sequence
@@ -16,6 +17,9 @@ from typing import Sequence
 import numpy as np
 
 from .kwin_runner import _stream_fastqs_to_stdin, find_kwin_binary
+from .log import format_duration, get_logger
+
+logger = get_logger("polydose.sv")
 
 
 _SV_COLUMNS = ("chrom", "pos", "end", "svtype", "svlen", "ref_left", "ref_right", "alt_junction")
@@ -287,6 +291,7 @@ def scan_sv_sample(
     if not paths:
         raise FileNotFoundError(f"No FASTQs or cached SV counts for {sample} at {out}")
     bin_path = find_kwin_binary(kwin_bin)
+    t0 = time.perf_counter()
 
     with tempfile.TemporaryDirectory(prefix="polydose_sv_", dir=cdir) as tmp:
         root = Path(tmp)
@@ -315,6 +320,10 @@ def scan_sv_sample(
             if proc.wait() != 0:
                 stderr.seek(0)
                 raise RuntimeError(f"kwin SV failed for {sample}: {stderr.read().decode(errors='replace')}")
+            stderr.seek(0)
+            sv_stderr = stderr.read().decode(errors="replace").strip()
+            if sv_stderr:
+                logger.debug("[sv] kwin sv stderr (%s):\n%s", sample, sv_stderr)
             stdout.seek(0)
             header = stdout.readline().decode("utf-8").rstrip("\r\n")
             if header != "id\tref\talt\tleft\tright":
@@ -338,6 +347,12 @@ def scan_sv_sample(
             cache_format=_CACHE_FORMAT, fastq_signature=current_fastq_sig,
         )
         os.replace(result, out)
+        logger.info(
+            "[sv] counted sample=%s sv_sites=%d elapsed=%s",
+            sample,
+            len(sv_sites),
+            format_duration(time.perf_counter() - t0),
+        )
     return out
 
 

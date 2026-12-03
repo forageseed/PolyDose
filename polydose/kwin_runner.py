@@ -7,13 +7,17 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Sequence
 
 import numpy as np
 
+from .log import format_duration, format_rss, get_logger
 from .panel import Sites, write_sites_tsv
+
+logger = get_logger("polydose.kwin")
 
 
 def find_kwin_binary(explicit: str | Path | None = None) -> Path:
@@ -103,13 +107,22 @@ def build_decoy_cache(
     """Run kwin with empty stdin to generate and atomically save a decoy k-mer cache."""
     out = Path(cache_path)
     if out.is_file() and not force:
+        logger.info("[index] reusing cached decoy index: %s", out)
         return out
+    t0 = time.perf_counter()
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(out.suffix + ".tmp")
     if tmp.exists():
         tmp.unlink()
 
     bin_path = find_kwin_binary(kwin_bin)
+    logger.info(
+        "[index] building decoy cache out=%s decoy_files=%d k=%d threads=%d",
+        out,
+        len(list(decoy_fastas)),
+        k,
+        threads,
+    )
     env = os.environ.copy()
     env["KWIN_DECOY"] = ",".join(str(p) for p in decoy_fastas)
     env["KWIN_DECOY_CACHE"] = str(tmp)
@@ -139,7 +152,16 @@ def build_decoy_cache(
         raise RuntimeError(f"kwin decoy build failed (rc={res.returncode}):\n{res.stderr}")
     if not tmp.exists():
         raise RuntimeError(f"kwin did not produce decoy cache {tmp}:\n{res.stderr}")
+    if res.stderr.strip():
+        logger.debug("[index] kwin stderr:\n%s", res.stderr.strip())
     os.replace(tmp, out)
+    size_mib = out.stat().st_size / (1024.0 * 1024.0)
+    logger.info(
+        "[index] built decoy cache out=%s size=%.1fMiB elapsed=%s",
+        out,
+        size_mib,
+        format_duration(time.perf_counter() - t0),
+    )
     return out
 
 
@@ -212,7 +234,7 @@ def _save_npz_atomic(path: Path, **arrays: np.ndarray) -> None:
     os.replace(tmp, path)
 
 
-def scan_sample_fastq(
+def _scan_sample_fastq_impl(
     sample: str,
     fq_paths: Sequence[str | Path],
     ref_fa: str | Path,
@@ -232,14 +254,29 @@ def scan_sample_fastq(
     group_hits: int = 2,
     keep_obs: bool = True,
     force: bool = False,
-) -> tuple[Path, Path | None]:
-    """Run `kwin` on one sample's FASTQ files and write compressed `.counts.npz` and `.obs.npz`."""
+) -> tuple[Path, Path | None, dict[str, object]]:
+    """Run `kwin` on one sample's FASTQ files and return paths plus QC/timing stats."""
+    t0 = time.perf_counter()
     cdir = Path(cache_dir)
     cdir.mkdir(parents=True, exist_ok=True)
     counts_npz, obs_npz, done_marker = sample_cache_paths(cdir, sample)
 
     if not force and done_marker.is_file() and counts_npz.is_file() and (not keep_obs or obs_npz.is_file()):
-        return counts_npz, (obs_npz if keep_obs else None)
+        with np.load(counts_npz) as cd:
+            depth = cd["ref"].astype(np.float64) + cd["alt"].astype(np.float64)
+        obs_cnt = 0
+        if keep_obs and obs_npz.is_file():
+            with np.load(obs_npz) as od:
+                obs_cnt = int(len(od["site"]))
+        stats: dict[str, object] = {
+            "cached": True,
+            "sites": len(sites),
+            "mean_depth": float(depth.mean()) if len(depth) else 0.0,
+            "cov_pct": 100.0 * float((depth > 0).mean()) if len(depth) else 0.0,
+            "obs": obs_cnt,
+            "elapsed": time.perf_counter() - t0,
+        }
+        return counts_npz, (obs_npz if keep_obs else None), stats
 
     sites_tsv = ensure_canonical_sites(sites, cdir)
     bin_path = find_kwin_binary(kwin_bin)
@@ -323,6 +360,7 @@ def scan_sample_fastq(
     stderr_txt = proc.stderr.read().decode("utf-8", errors="replace")
     rc = proc.wait()
 
+    obs_cnt = 0
     try:
         if stream_err is not None:
             raise RuntimeError(f"FASTQ streaming failed for {sample}: {stream_err}") from stream_err
@@ -332,6 +370,8 @@ def scan_sample_fastq(
             raise RuntimeError(
                 f"kwin site row count mismatch for {sample}: expected {len(sites)}, got {n_rows}\n{stderr_txt}"
             )
+        if stderr_txt.strip():
+            logger.debug("[count] kwin stderr (%s):\n%s", sample, stderr_txt.strip())
 
         _save_npz_atomic(counts_npz, ref=ref_arr, alt=alt_arr)
 
@@ -345,6 +385,7 @@ def scan_sample_fastq(
                     frags.append(int(h_s, 16))
                     site_idxs.append(int(si_s))
                     alleles.append(int(a_s))
+            obs_cnt = len(site_idxs)
             _save_npz_atomic(
                 obs_npz,
                 frag=np.asarray(frags, dtype=np.uint64),
@@ -359,7 +400,75 @@ def scan_sample_fastq(
         if tmp_obs_tsv is not None and tmp_obs_tsv.exists():
             tmp_obs_tsv.unlink()
 
-    return counts_npz, (obs_npz if keep_obs else None)
+    depth = ref_arr.astype(np.float64) + alt_arr.astype(np.float64)
+    stats = {
+        "cached": False,
+        "sites": len(sites),
+        "mean_depth": float(depth.mean()) if len(depth) else 0.0,
+        "cov_pct": 100.0 * float((depth > 0).mean()) if len(depth) else 0.0,
+        "obs": obs_cnt,
+        "elapsed": time.perf_counter() - t0,
+    }
+    return counts_npz, (obs_npz if keep_obs else None), stats
+
+
+def scan_sample_fastq(
+    sample: str,
+    fq_paths: Sequence[str | Path],
+    ref_fa: str | Path,
+    sites: Sites,
+    cache_dir: str | Path,
+    known_tsv: str | Path | None = None,
+    panel_tsv: str | Path | None = None,
+    decoy_cache: str | Path | None = None,
+    kwin_bin: str | Path | None = None,
+    k: int = 25,
+    flank: int = 150,
+    max_mm: int = 3,
+    min_hits: int = 1,
+    minq: int = 20,
+    kwin_threads: int = 4,
+    lw: int = 15,
+    group_hits: int = 2,
+    keep_obs: bool = True,
+    force: bool = False,
+) -> tuple[Path, Path | None]:
+    """Run `kwin` on one sample's FASTQ files and write compressed `.counts.npz` and `.obs.npz`."""
+    c_npz, o_npz, stats = _scan_sample_fastq_impl(
+        sample=sample,
+        fq_paths=fq_paths,
+        ref_fa=ref_fa,
+        sites=sites,
+        cache_dir=cache_dir,
+        known_tsv=known_tsv,
+        panel_tsv=panel_tsv,
+        decoy_cache=decoy_cache,
+        kwin_bin=kwin_bin,
+        k=k,
+        flank=flank,
+        max_mm=max_mm,
+        min_hits=min_hits,
+        minq=minq,
+        kwin_threads=kwin_threads,
+        lw=lw,
+        group_hits=group_hits,
+        keep_obs=keep_obs,
+        force=force,
+    )
+    tag = "cached(hit)" if stats["cached"] else "counted"
+    rss_str = format_rss()
+    logger.info(
+        "[count] %s sample=%s sites=%d mean_depth=%.2f cov=%.1f%% obs=%d elapsed=%s%s",
+        tag,
+        sample,
+        stats["sites"],
+        stats["mean_depth"],
+        stats["cov_pct"],
+        stats["obs"],
+        format_duration(float(stats["elapsed"])),
+        f" {rss_str}" if rss_str else "",
+    )
+    return c_npz, o_npz
 
 
 def import_counts_file(
@@ -489,14 +598,26 @@ def scan_cohort_fastq(
     force: bool = False,
 ) -> dict[str, tuple[Path, Path | None]]:
     """Run kwin over a cohort of FASTQ samples with bounded parallel workers."""
+    t0 = time.perf_counter()
     ensure_canonical_sites(sites, cache_dir)
     results: dict[str, tuple[Path, Path | None]] = {}
-    max_workers = max(1, min(jobs, len(samples)))
+    total = len(samples)
+    max_workers = max(1, min(jobs, total))
+    logger.info(
+        "[count] scanning fastq_samples=%d jobs=%d kwin_threads=%d k=%d flank=%d minq=%d keep_obs=%s",
+        total,
+        max_workers,
+        kwin_threads,
+        k,
+        flank,
+        minq,
+        keep_obs,
+    )
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futs = {
             pool.submit(
-                scan_sample_fastq,
+                _scan_sample_fastq_impl,
                 sample=name,
                 fq_paths=fqs,
                 ref_fa=ref_fa,
@@ -519,7 +640,28 @@ def scan_cohort_fastq(
             ): name
             for name, fqs in samples
         }
+        done_n = 0
         for fut in as_completed(futs):
             name = futs[fut]
-            results[name] = fut.result()
+            c_npz, o_npz, stats = fut.result()
+            results[name] = (c_npz, o_npz)
+            done_n += 1
+            total_elapsed = time.perf_counter() - t0
+            eta = (total_elapsed / done_n) * (total - done_n) if done_n < total else 0.0
+            tag = "cached(hit)" if stats["cached"] else "counted"
+            rss_str = format_rss()
+            logger.info(
+                "[count] [%d/%d] %s sample=%s sites=%d mean_depth=%.2f cov=%.1f%% obs=%d sample_time=%s eta=%s%s",
+                done_n,
+                total,
+                tag,
+                name,
+                stats["sites"],
+                stats["mean_depth"],
+                stats["cov_pct"],
+                stats["obs"],
+                format_duration(float(stats["elapsed"])),
+                format_duration(eta),
+                f" {rss_str}" if rss_str else "",
+            )
     return results

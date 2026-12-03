@@ -96,3 +96,7 @@ These are for 18 test samples, 281k SNPs, read-level emission and the alignment 
 | Cohort LD term | experimental; heterozygous accuracy at 2× 0.741 → 0.760, hard accuracy unchanged |
 | Panel from a phased VCF (PGGB, Minigraph-Cactus) | implemented in CLI (`polydose panel` / [`scripts/vcf_to_panel.py`](../scripts/vcf_to_panel.py)); checked by round trip of the alfalfa panel (245,743 sites × 16 haplotypes) |
 | Real whole-genome runs, real 6× and 8× benchmarks | pending server benchmarks |
+
+## Logging and telemetry
+
+All CLI subcommands accept `--log-level {DEBUG,INFO,WARNING,ERROR}`, `-v`/`--verbose`, `-q`/`--quiet`, and `--log-file PATH` (either before or after the subcommand) to emit timestamped progress lines with chunk/sample ETA, stage timing, and RSS telemetry. `count`, `learn`, `call`, and `run` also accept `--summary-json PATH` to write a structured run-summary JSON.

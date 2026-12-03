@@ -96,3 +96,7 @@ flowchart TD
 | 群体 LD 项 | 试验性，2× 杂合准确率 0.741 → 0.760，总准确率不变 |
 | 从已分相 VCF（PGGB、Minigraph-Cactus）读入面板 | 已接入 CLI（`polydose panel` / [`scripts/vcf_to_panel.py`](../scripts/vcf_to_panel.py)），用苜蓿面板做了 245,743 位点 × 16 单倍型往返验证 |
 | 真实全基因组运行、真实 6× 与 8× 基准评测 | 待服务器评测 |
+
+## 运行日志与统计汇总
+
+所有子命令（子命令前后均可放置）均支持 `--log-level {DEBUG,INFO,WARNING,ERROR}`、`-v`/`--verbose`、`-q`/`--quiet` 与 `--log-file PATH`，输出带时间戳的样本/chunk 进度、吞吐速率、ETA、分阶段耗时与峰值内存 RSS。`count`、`learn`、`call`、`run` 另支持 `--summary-json PATH` 输出结构化 JSON 摘要。

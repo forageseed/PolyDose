@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import dataclasses
+from datetime import datetime
 import os
 import tempfile
 import time
@@ -12,6 +13,7 @@ from typing import Sequence
 
 import numpy as np
 
+from . import __version__
 from ._inference import ChunkInference, InferenceOptions, StatePosteriors
 from .emission import EmissionParams, cap_depth, dosage_likelihoods, estimate_emission_params, fit_copy_mismatch
 from .hmm import (
@@ -27,9 +29,12 @@ from .hmm import (
     prepare_panel_arrays,
 )
 from .kwin_runner import import_counts_file, sample_cache_paths, scan_cohort_fastq
+from .log import format_duration, format_rss, get_logger, peak_rss_mib, write_summary_json
 from .panel import Sites, load_panel_matrix, save_q_matrix
 from .sv import SvSite, fit_sv_carriers, infer_sv_dosage, load_sv_counts
 from .vcf_out import StreamingVcfWriter
+
+logger = get_logger("polydose.cohort")
 
 
 @dataclasses.dataclass
@@ -184,14 +189,18 @@ def prepare_sample_caches(
     cache_map: dict[str, tuple[Path, Path | None]] = {}
 
     fq_samples: list[tuple[str, Sequence[Path]]] = []
+    cache_hits = 0
+    imported = 0
     for sp in samples:
         counts_npz, obs_npz, done_marker = sample_cache_paths(cdir, sp.sample)
         if not force and done_marker.is_file() and counts_npz.is_file():
             if not keep_obs or obs_npz.is_file():
                 cache_map[sp.sample] = (counts_npz, obs_npz if (keep_obs and obs_npz.is_file()) else None)
+                cache_hits += 1
                 continue
             if allow_cached_without_obs and not sp.fastqs and sp.counts is None:
                 cache_map[sp.sample] = (counts_npz, None)
+                cache_hits += 1
                 continue
         if sp.counts is not None:
             cache_map[sp.sample] = import_counts_file(
@@ -202,12 +211,22 @@ def prepare_sample_caches(
                 obs_path=sp.obs,
                 force=force,
             )
+            imported += 1
         elif sp.fastqs:
             fq_samples.append((sp.sample, sp.fastqs))
         else:
             raise FileNotFoundError(
                 f"Sample '{sp.sample}' has no cached counts in {cdir} and no FASTQ/counts input path"
             )
+
+    logger.info(
+        "[count] samples=%d cache_hits=%d imported=%d to_scan=%d keep_obs=%s",
+        len(samples),
+        cache_hits,
+        imported,
+        len(fq_samples),
+        keep_obs,
+    )
 
     if fq_samples:
         if ref_fa is None:
@@ -462,7 +481,7 @@ def _estimate_from_flanks(
         depth_pilot.append(eval_dp)
         post_pilot.append(post)
     if not alt_pilot:
-        print("[emission] no pilot windows with at least five SNPs; using supplied parameters", flush=True)
+        logger.warning("[emission] no pilot windows with at least five SNPs; using supplied parameters")
         return inference
     rho_em, bias = estimate_emission_params(
         np.concatenate(alt_pilot), np.concatenate(depth_pilot), np.concatenate(post_pilot),
@@ -470,10 +489,13 @@ def _estimate_from_flanks(
     )
     model = inference.options.emission.model
     fitted = EmissionParams(model=model, rho=rho_em if model == "betabinom" else 0.0, ref_bias=bias)
-    print(
-        f"[emission] model={model} estimated_rho={fitted.rho:.6f} ALT_odds_multiplier={fitted.ref_bias:.6f} "
-        f"pilot_samples={alt_pilot[0].shape[1]} heldout_sites={sum(len(a) for a in alt_pilot)}",
-        flush=True,
+    logger.info(
+        "[emission] model=%s estimated_rho=%.6f ALT_odds_multiplier=%.6f pilot_samples=%d heldout_sites=%d",
+        model,
+        fitted.rho,
+        fitted.ref_bias,
+        alt_pilot[0].shape[1],
+        sum(len(a) for a in alt_pilot),
     )
     return dataclasses.replace(inference, options=dataclasses.replace(inference.options, emission=fitted))
 
@@ -515,15 +537,19 @@ def _estimate_copy_mismatch_from_flanks(
         copied.append(prior.transpose(0, 2, 1)[covered])
         reads.append(likelihood.transpose(0, 2, 1)[covered])
     if not copied:
-        print("[emission] no covered pilot SNPs with a binary reference across all haplotypes; "
-              f"using supplied copy mismatch theta={theta:.6f}", flush=True)
+        logger.warning(
+            "[emission] no covered pilot SNPs with a binary reference across all haplotypes; "
+            "using supplied copy mismatch theta=%.6f",
+            theta,
+        )
         return theta
 
     fitted = fit_copy_mismatch(np.concatenate(copied), np.concatenate(reads), initial=theta)
-    print(
-        f"[emission] estimated_copy_mismatch={fitted:.6f} initial_theta={theta:.6f} "
-        f"heldout_observations={sum(len(a) for a in copied)}",
-        flush=True,
+    logger.info(
+        "[emission] estimated_copy_mismatch=%.6f initial_theta=%.6f heldout_observations=%d",
+        fitted,
+        theta,
+        sum(len(a) for a in copied),
     )
     return fitted
 
@@ -553,9 +579,11 @@ def fit_cohort_panel(
     resume: bool = False,
     seed: int = 3,
     inference_options: InferenceOptions | None = None,
+    summary_json: str | Path | None = None,
 ) -> tuple[np.ndarray, list[str]]:
     """Learn or refine haplotype allele-probability matrix `q` via chunked cohort EM."""
-    t0 = time.time()
+    t_start = time.perf_counter()
+    started_at = datetime.now().isoformat(timespec="seconds")
     s_total = len(sites)
     em_samples = _select_em_samples(sample_names, cache_map, em_max_samples)
     em_paths = [cache_map[name][0] for name in em_samples]
@@ -565,6 +593,7 @@ def fit_cohort_panel(
     batch_size = max(1, batch_size)
 
     # Compute cohort allele frequency in O(S) RAM.
+    t_load0 = time.perf_counter()
     alt_sum = np.zeros(s_total, dtype=np.float64)
     dp_sum = np.zeros(s_total, dtype=np.float64)
     raw_depth_sum = 0.0
@@ -581,6 +610,7 @@ def fit_cohort_panel(
         dp_sum += depth
     af = np.clip(alt_sum / np.maximum(dp_sum, 1.0), 0.01, 0.99).astype(np.float32)
     mean_dp = raw_depth_sum / max(1, s_total * len(em_paths))
+    load_s = time.perf_counter() - t_load0
 
     rng = np.random.default_rng(seed)
     if mode in ("augment", "relearn"):
@@ -616,16 +646,36 @@ def fit_cohort_panel(
             q = np.where(free, np.nan_to_num(q_prev, nan=0.5), q).astype(np.float32)
             if len(prev_names) == k:
                 hap_names = prev_names
-            print(f"[em] resumed q from {q_path}", flush=True)
+            logger.info("[em] resumed q from %s", q_path)
 
+    t_fit0 = time.perf_counter()
     inference = _estimate_from_flanks(inference, sites, q, em_paths, lam, medians)
+    fit_s = time.perf_counter() - t_fit0
+
     local_haps = inference.options.panel_haps(k, ploidy)
     backend = inference.options.backend(local_haps, ploidy)
-    print(
-        f"[em] mode={mode} em_samples={len(em_samples)}/{len(sample_names)} sites={s_total} "
-        f"mean_depth={mean_dp:.2f} K={k} window_haps={local_haps} "
-        f"window_states={num_states(local_haps, ploidy)} backend={backend} free_share={free.mean():.3f}",
-        flush=True,
+    em_params = inference.options.emission
+    rss_str = format_rss()
+    logger.info(
+        "[em] mode=%s em_samples=%d/%d sites=%d mean_depth=%.2f K=%d window_haps=%d "
+        "window_states=%d backend=%s threads=%d batch_size=%d free_share=%.3f emission=%s(rho=%.4f,ref_bias=%.4f)%s%s",
+        mode,
+        len(em_samples),
+        len(sample_names),
+        s_total,
+        mean_dp,
+        k,
+        local_haps,
+        num_states(local_haps, ploidy),
+        backend,
+        nproc,
+        batch_size,
+        float(free.mean()),
+        em_params.model,
+        em_params.rho,
+        em_params.ref_bias,
+        f" max_depth_ratio={ratio:g}" if ratio is not None else "",
+        f" {rss_str}" if rss_str else "",
     )
 
     chrom_chunks: list[tuple[int, int, int, int, np.ndarray]] = []
@@ -640,10 +690,15 @@ def fit_cohort_panel(
             chrom_chunks.append((ext_s0, ext_s1, core_s0, core_s1, rho_c))
 
     cols = list(range(0, len(em_paths), max(1, batch_size)))
+    last_dq = 0.0
+    last_sharp = 0.0
+
+    t_em0 = time.perf_counter()
 
     def run_iterations(submit_fn) -> None:
-        nonlocal q
+        nonlocal q, last_dq, last_sharp
         for it in range(1, iters + 1):
+            t_it = time.perf_counter()
             num = np.zeros((s_total, k), dtype=np.float64)
             den = np.zeros((s_total, k), dtype=np.float64)
             for ext_s0, ext_s1, core_s0, core_s1, rho_c in chrom_chunks:
@@ -674,9 +729,21 @@ def fit_cohort_panel(
             sharp = float(((q[:, k0:] < 0.1) | (q[:, k0:] > 0.9)).mean()) if k > k0 else float(
                 ((q < 0.1) | (q > 0.9)).mean()
             )
-            print(
-                f"[em] iter={it}/{iters} mean|dq|={dq:.4f} sharp_share={sharp:.3f} elapsed={time.time() - t0:.1f}s",
-                flush=True,
+            last_dq = dq
+            last_sharp = sharp
+            it_dt = time.perf_counter() - t_it
+            eta_s = it_dt * (iters - it) if it < iters else 0.0
+            rss_str = format_rss()
+            logger.info(
+                "[em] iter=%d/%d mean|dq|=%.4f sharp_share=%.3f iter_time=%s elapsed=%s eta=%s%s",
+                it,
+                iters,
+                dq,
+                sharp,
+                format_duration(it_dt),
+                format_duration(time.perf_counter() - t_start),
+                format_duration(eta_s),
+                f" {rss_str}" if rss_str else "",
             )
 
     if nproc <= 1:
@@ -685,6 +752,55 @@ def fit_cohort_panel(
     else:
         with Pool(nproc, initializer=_init_em_worker, initargs=(inference,)) as pool:
             run_iterations(lambda tasks: pool.imap_unordered(_run_em_task, tasks, chunksize=1))
+
+    em_s = time.perf_counter() - t_em0
+    total_s = time.perf_counter() - t_start
+    rss_str = format_rss()
+    logger.info(
+        "[em] finished %s in %s (load=%.1fs fit=%.1fs em=%.1fs)%s",
+        q_path,
+        format_duration(total_s),
+        load_s,
+        fit_s,
+        em_s,
+        f" {rss_str}" if rss_str else "",
+    )
+    if summary_json is not None:
+        pk = peak_rss_mib()
+        write_summary_json(
+            summary_json,
+            {
+                "version": __version__,
+                "command": "learn",
+                "started_at": started_at,
+                "finished_at": datetime.now().isoformat(timespec="seconds"),
+                "mode": mode,
+                "samples": len(sample_names),
+                "em_samples": len(em_samples),
+                "sites": s_total,
+                "chroms": len(sites.chroms),
+                "ploidy": ploidy,
+                "K": k,
+                "window_haps": local_haps,
+                "window_states": num_states(local_haps, ploidy),
+                "backend": backend,
+                "iters": iters,
+                "qc": {
+                    "mean_depth": round(mean_dp, 4),
+                    "free_share": round(float(free.mean()), 4),
+                    "final_mean_dq": round(last_dq, 6),
+                    "final_sharp_share": round(last_sharp, 4),
+                },
+                "timings_s": {
+                    "load": round(load_s, 3),
+                    "fit": round(fit_s, 3),
+                    "em": round(em_s, 3),
+                    "total": round(total_s, 3),
+                },
+                "peak_rss_mib": None if pk is None else round(pk, 2),
+                "output": str(q_path),
+            },
+        )
 
     return q, hap_names
 
@@ -784,9 +900,11 @@ def joint_call_cohort(
     sv_panel: np.ndarray | None = None,
     sv_em: str = "none",
     sv_em_iters: int = 20,
+    summary_json: str | Path | None = None,
 ) -> Path:
     """Stream chromosome-by-chromosome, chunk-by-chunk joint calling into a multi-sample VCF."""
-    t0 = time.time()
+    t_start = time.perf_counter()
+    started_at = datetime.now().isoformat(timespec="seconds")
     Xr, Xs = prepare_panel_arrays(q_mat=q_mat, panel_mat=panel_mat, theta=theta, freeze_panel=freeze_panel)
     k = Xr.shape[1]
     n_samples = len(sample_names)
@@ -797,16 +915,21 @@ def joint_call_cohort(
     counts_paths = [cache_map[name][0] for name in sample_names]
     depth_medians = None if inference.options.max_depth_ratio is None else _sample_depth_medians(counts_paths)
     inference = _estimate_from_flanks(inference, sites, Xs, counts_paths, lam, depth_medians)
+    effective_theta = theta
     if inference.options.estimate_copy_mismatch:
         if panel_mat is None or (q_mat is not None and not freeze_panel):
-            print("[emission] copy mismatch estimation needs a fixed reference panel; "
-                  f"using supplied theta={theta:.6f}", flush=True)
+            logger.warning(
+                "[emission] copy mismatch estimation needs a fixed reference panel; "
+                "using supplied theta=%.6f",
+                theta,
+            )
         else:
             fitted_theta = _estimate_copy_mismatch_from_flanks(
                 inference, sites, Xr, Xs, counts_paths,
                 lam=lam, theta=theta, median_depths=depth_medians,
             )
             if fitted_theta != theta:
+                effective_theta = fitted_theta
                 Xr, Xs = prepare_panel_arrays(
                     q_mat=q_mat, panel_mat=panel_mat, theta=fitted_theta, freeze_panel=freeze_panel,
                 )
@@ -835,25 +958,69 @@ def joint_call_cohort(
     counts_all = [str(path) for path in counts_paths]
     obs_all = [str(cache_map[name][1]) if cache_map[name][1] is not None else None for name in sample_names]
     fragment_samples = sum(path is not None for path in obs_all) if backend != "beam" else 0
-    print(
-        f"[call] samples={n_samples} sites={len(sites)} chroms={len(sites.chroms)} "
-        f"ploidy={ploidy} K={k} window_haps={local_haps} window_states={window_states} "
-        f"backend={backend} chunk_size={eff_chunk} overlap={overlap} fragment_samples={fragment_samples}"
-        + (f" sv_sites={len(sv_sites)} sv_em={sv_em} sv_anchor_backend={backend} sv_anchor_limit={target_anchors}"
-           if sv_sites else ""),
-        flush=True,
+    prep_s = time.perf_counter() - t_start
+
+    em_p = inference.options.emission
+    rss_str = format_rss()
+    sv_header = (
+        f" sv_sites={len(sv_sites)} sv_em={sv_em} sv_anchor_backend={backend} sv_anchor_limit={target_anchors}"
+        if sv_sites else ""
+    )
+    depth_guard_str = (
+        f" max_depth_ratio={inference.options.max_depth_ratio:g}"
+        if inference.options.max_depth_ratio is not None else ""
+    )
+    logger.info(
+        "[call] samples=%d sites=%d chroms=%d ploidy=%d K=%d window_haps=%d window_states=%d "
+        "backend=%s chunk_size=%d overlap=%d fragment_samples=%d%s "
+        "threads=%d batch_size=%d lam=%g theta=%.4f read_err=%g seq_err=%g "
+        "emission=%s(rho=%.4f,ref_bias=%.4f)%s%s",
+        n_samples,
+        len(sites),
+        len(sites.chroms),
+        ploidy,
+        k,
+        local_haps,
+        window_states,
+        backend,
+        eff_chunk,
+        overlap,
+        fragment_samples,
+        sv_header,
+        nproc,
+        batch_size,
+        lam,
+        effective_theta,
+        read_err,
+        seq_err,
+        em_p.model,
+        em_p.rho,
+        em_p.ref_bias,
+        depth_guard_str,
+        f" {rss_str}" if rss_str else "",
     )
 
     sample_idx_batches = [
         list(range(i, min(n_samples, i + max(1, batch_size))))
         for i in range(0, n_samples, max(1, batch_size))
     ]
+    hmm_s = 0.0
+    sv_s = 0.0
+    write_s = 0.0
+    depth_sum = 0
+    covered_cells = 0
+    total_sites = len(sites)
+    done_sites = 0
+    t_run0 = time.perf_counter()
+
     tmp_ctx_dir = tempfile.TemporaryDirectory(prefix="polydose_call_", dir=str(work_dir) if work_dir else None)
     try:
         ctx_root = Path(tmp_ctx_dir.name)
 
         def run_chunks(dispatch_fn) -> Path:
-            with StreamingVcfWriter(
+            nonlocal hmm_s, sv_s, write_s, depth_sum, covered_cells, done_sites
+            t_open = time.perf_counter()
+            writer = StreamingVcfWriter(
                 out_path=out_vcf_path,
                 sites=sites,
                 sample_names=sample_names,
@@ -861,7 +1028,9 @@ def joint_call_cohort(
                 contig_lengths=contig_lengths,
                 threads=min(4, max(1, nproc)),
                 include_sv=bool(sv_sites),
-            ) as writer:
+            )
+            write_s += time.perf_counter() - t_open
+            with writer:
                 for cname, cs0, cs1 in sites.chrom_slices:
                     pos_chrom = sites.pos[cs0:cs1]
                     rho_chrom = compute_rho(pos_chrom, lam=lam)
@@ -871,7 +1040,9 @@ def joint_call_cohort(
                             chunks, unique_anchors, target_anchors, cs0, cs1, pos_chrom, overlap, lam,
                         )
                     peak_anchors = 0
+                    n_chunks = len(chunks)
                     for ch_i, (ext_s0, ext_s1, core_s0, core_s1) in enumerate(chunks):
+                        t_ch = time.perf_counter()
                         rho_chunk = rho_chrom[ext_s0 - cs0 : ext_s1 - cs0].copy()
                         rho_chunk[0] = 0.0
                         ctx_path = ctx_root / f"chunk_{cname}_{ch_i}.npz"
@@ -905,6 +1076,7 @@ def joint_call_cohort(
                         ref_buf = np.empty((core_len, n_samples), dtype=np.uint32)
                         alt_buf = np.empty((core_len, n_samples), dtype=np.uint32)
 
+                        t_hmm = time.perf_counter()
                         for batch_res in dispatch_fn(tasks):
                             for s_idx, post_core, ref_core, alt_core, states in batch_res:
                                 post_buf[:, :, s_idx] = post_core
@@ -912,26 +1084,62 @@ def joint_call_cohort(
                                 alt_buf[:, s_idx] = alt_core
                                 for s, state in states.items():
                                     priors[s][s_idx] = state
+                        hmm_s += time.perf_counter() - t_hmm
+
+                        cell_depth = ref_buf + alt_buf
+                        depth_sum += int(cell_depth.sum(dtype=np.uint64))
+                        covered_cells += int(np.count_nonzero(cell_depth))
 
                         if len(variants):
+                            t_sv = time.perf_counter()
                             sv_post, sv_ref, sv_alt = _call_sv_chunk(
                                 sv_sites, variants, anchors, ext_s0, priors, sv_counts_paths,
                                 sv_panel, seq_err, sv_em, sv_em_iters,
                             )
+                            sv_s += time.perf_counter() - t_sv
+                            t_wr = time.perf_counter()
                             writer.write_mixed_chunk(
                                 core_s0, core_s1, post_buf, ref_buf, alt_buf,
                                 [sv_sites[i] for i in variants], sv_post, sv_ref, sv_alt,
                             )
+                            write_s += time.perf_counter() - t_wr
                         else:
+                            t_wr = time.perf_counter()
                             writer.write_chunk(core_s0, core_s1, post_buf, ref_buf, alt_buf)
+                            write_s += time.perf_counter() - t_wr
                         if ctx_path.exists():
                             ctx_path.unlink()
-                    print(
-                        f"[call] wrote {cname} ({cs1 - cs0} sites) chunks={len(chunks)}"
-                        + (f" peak_sv_anchors_per_chunk={peak_anchors}" if sv_sites else "")
-                        + f" elapsed={time.time() - t0:.1f}s",
-                        flush=True,
+
+                        done_sites += core_len
+                        ch_dt = time.perf_counter() - t_ch
+                        run_dt = max(1e-6, time.perf_counter() - t_run0)
+                        rate = done_sites / run_dt
+                        eta_s = max(0, total_sites - done_sites) / rate if rate > 0 else 0.0
+                        pct = 100.0 * done_sites / max(1, total_sites)
+                        ch_rss = format_rss()
+                        logger.info(
+                            "[call] %s chunk %d/%d (%d/%d, %.1f%%) chunk=%s rate=%.0f sites/s eta=%s%s",
+                            cname,
+                            ch_i + 1,
+                            n_chunks,
+                            done_sites,
+                            total_sites,
+                            pct,
+                            format_duration(ch_dt),
+                            rate,
+                            format_duration(eta_s),
+                            f" {ch_rss}" if ch_rss else "",
+                        )
+                    logger.info(
+                        "[call] wrote %s (%d sites) chunks=%d%s elapsed=%.1fs",
+                        cname,
+                        cs1 - cs0,
+                        n_chunks,
+                        f" peak_sv_anchors_per_chunk={peak_anchors}" if sv_sites else "",
+                        time.perf_counter() - t_start,
                     )
+                t_close = time.perf_counter()
+            write_s += time.perf_counter() - t_close
             return Path(out_vcf_path)
 
         if nproc <= 1:
@@ -943,5 +1151,71 @@ def joint_call_cohort(
     finally:
         tmp_ctx_dir.cleanup()
 
-    print(f"[call] finished {out_path} in {time.time() - t0:.1f}s", flush=True)
+    total_s = time.perf_counter() - t_start
+    total_cells = max(1, total_sites * max(1, n_samples))
+    mean_dp = depth_sum / total_cells
+    cov_pct = 100.0 * covered_cells / total_cells
+    fin_rss = format_rss()
+    logger.info(
+        "[call] finished %s in %.1fs (prep=%.1fs hmm=%.1fs sv=%.1fs write=%.1fs) "
+        "mean_depth=%.2f cov=%.1f%%%s",
+        out_path,
+        total_s,
+        prep_s,
+        hmm_s,
+        sv_s,
+        write_s,
+        mean_dp,
+        cov_pct,
+        f" {fin_rss}" if fin_rss else "",
+    )
+    if summary_json is not None:
+        pk = peak_rss_mib()
+        write_summary_json(
+            summary_json,
+            {
+                "version": __version__,
+                "command": "call",
+                "started_at": started_at,
+                "finished_at": datetime.now().isoformat(timespec="seconds"),
+                "samples": n_samples,
+                "sites": total_sites,
+                "chroms": len(sites.chroms),
+                "ploidy": ploidy,
+                "K": k,
+                "window_haps": local_haps,
+                "window_states": window_states,
+                "backend": backend,
+                "fragment_samples": fragment_samples,
+                "sv_sites": len(sv_sites),
+                "params": {
+                    "chunk_size": eff_chunk,
+                    "overlap": overlap,
+                    "threads": nproc,
+                    "batch_size": batch_size,
+                    "lam": lam,
+                    "theta": effective_theta,
+                    "read_err": read_err,
+                    "seq_err": seq_err,
+                    "unif": unif,
+                    "emission": em_p.model,
+                    "emission_rho": round(float(em_p.rho), 6),
+                    "ref_bias": round(float(em_p.ref_bias), 6),
+                    "max_depth_ratio": inference.options.max_depth_ratio,
+                },
+                "qc": {
+                    "mean_depth": round(mean_dp, 4),
+                    "covered_pct": round(cov_pct, 2),
+                },
+                "timings_s": {
+                    "prep": round(prep_s, 3),
+                    "hmm": round(hmm_s, 3),
+                    "sv": round(sv_s, 3),
+                    "write": round(write_s, 3),
+                    "total": round(total_s, 3),
+                },
+                "peak_rss_mib": None if pk is None else round(pk, 2),
+                "output": str(out_path),
+            },
+        )
     return out_path

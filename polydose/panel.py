@@ -6,9 +6,14 @@ import gzip
 import os
 import sys
 from pathlib import Path
+import time
 from typing import Iterable, Sequence
 
 import numpy as np
+
+from .log import format_duration, get_logger
+
+logger = get_logger("polydose.panel")
 
 
 @dataclasses.dataclass
@@ -189,6 +194,7 @@ def vcf_to_panel(
     keep_monomorphic: bool = False,
 ) -> dict[str, object]:
     """Convert a phased VCF (e.g. PGGB / Minigraph-Cactus) to `<out>.panel.tsv` and `<out>.sites.tsv`."""
+    t0 = time.perf_counter()
     chrom = start = end = None
     if region:
         chrom = region.split(":")[0]
@@ -305,10 +311,17 @@ def vcf_to_panel(
         "panel_path": out_str + ".panel.tsv",
         "sites_path": out_str + ".sites.tsv",
     }
-    print(
-        f"records read {counts['records']}  nested skipped {counts['nested']}  "
-        f"non-SNP alleles skipped {counts['not_snp']}  conflicting alleles set to NA {counts['conflict']}  "
-        f"no ALT in panel, dropped {mono}  sites written {kept}  "
-        f"haplotypes {len(hap)} ({', '.join(f'{s}:{p}' for s, p in stats['samples'])})"
+    logger.info(
+        "[panel] records_read=%d nested_skipped=%d non_snp_skipped=%d conflicts=%d "
+        "monomorphic_dropped=%d sites_written=%d haplotypes=%d (%s) elapsed=%s",
+        counts["records"],
+        counts["nested"],
+        counts["not_snp"],
+        counts["conflict"],
+        mono,
+        kept,
+        len(hap),
+        ", ".join(f"{s}:{p}" for s, p in stats["samples"]),
+        format_duration(time.perf_counter() - t0),
     )
     return stats

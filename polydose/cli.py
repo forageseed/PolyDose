@@ -2,17 +2,25 @@
 from __future__ import annotations
 
 import argparse
+import platform
 import sys
+import time
 from pathlib import Path
 
+import numpy as np
+
 from . import __version__
+from ._hmm_rust import rust_abi_version, rust_available, rust_library_path
 from ._inference import DEFAULT_BEAM_MASS, DEFAULT_BEAM_STATES, InferenceOptions
 from .cohort import SampleSpec, fit_cohort_panel, joint_call_cohort, parse_samplesheet, prepare_sample_caches
 from .emission import EmissionParams
 from .hmm import DEFAULT_LAM, DEFAULT_READ_ERR, DEFAULT_SEQ_ERR, DEFAULT_THETA, DEFAULT_UNIF
 from .kwin_runner import build_decoy_cache, read_contig_lengths
+from .log import configure_logging, flush_logs, format_duration, format_rss, get_logger, peak_rss_mib, write_summary_json
 from .panel import load_panel_matrix, load_sites, vcf_to_panel
 from .sv import load_sv_panel, load_sv_sites, scan_sv_sample
+
+logger = get_logger("polydose.cli")
 
 
 def _resolve_samples_and_sites(args: argparse.Namespace, allow_sample_only: bool = False) -> tuple[list[SampleSpec], Path | None]:
@@ -184,6 +192,7 @@ def cmd_panel(args: argparse.Namespace) -> None:
 
 
 def cmd_index(args: argparse.Namespace) -> None:
+    t0 = time.perf_counter()
     decoy_list: list[str] = []
     for item in args.decoy:
         decoy_list.extend(x for x in item.split(",") if x)
@@ -205,10 +214,16 @@ def cmd_index(args: argparse.Namespace) -> None:
         group_hits=args.group_hits,
         force=args.force,
     )
-    print(f"[index] wrote decoy cache: {out}")
+    logger.info(
+        "[index] wrote decoy cache: %s elapsed=%s %s",
+        out,
+        format_duration(time.perf_counter() - t0),
+        format_rss(),
+    )
 
 
 def cmd_count(args: argparse.Namespace) -> None:
+    t0 = time.perf_counter()
     sites = load_sites(args.sites)
     samples, _ = _resolve_samples_and_sites(args)
     cache_dir = Path(args.cache_dir)
@@ -234,8 +249,30 @@ def cmd_count(args: argparse.Namespace) -> None:
         keep_obs=not args.no_obs,
         force=args.force_count,
     )
-    _sv_counts(args, samples, cache_dir, scan=True)
-    print(f"[count] cached {len(res)} sample(s) under {cache_dir}")
+    variants, sv_paths = _sv_counts(args, samples, cache_dir, scan=True)
+    elapsed = time.perf_counter() - t0
+    logger.info(
+        "[count] cached %d sample(s) under %s elapsed=%s %s",
+        len(res),
+        cache_dir,
+        format_duration(elapsed),
+        format_rss(),
+    )
+    if getattr(args, "summary_json", None):
+        write_summary_json(
+            args.summary_json,
+            {
+                "version": __version__,
+                "command": "count",
+                "samples": len(res),
+                "sites": len(sites),
+                "sv_sites": len(variants),
+                "cache_dir": str(cache_dir),
+                "sv_cache_files": [str(p) for p in sv_paths],
+                "timings_s": {"total": round(elapsed, 3)},
+                "peak_rss_mib": None if peak_rss_mib() is None else round(peak_rss_mib(), 2),
+            },
+        )
 
 
 def cmd_learn(args: argparse.Namespace) -> None:
@@ -276,6 +313,7 @@ def cmd_learn(args: argparse.Namespace) -> None:
         em_max_samples=args.em_max_samples,
         resume=args.resume,
         inference_options=options,
+        summary_json=getattr(args, "summary_json", None),
     )
 
 
@@ -332,6 +370,7 @@ def cmd_call(args: argparse.Namespace) -> None:
         sv_panel=carriers,
         sv_em=args.sv_em,
         sv_em_iters=args.sv_em_iters,
+        summary_json=getattr(args, "summary_json", None),
     )
 
 
@@ -456,6 +495,38 @@ def cmd_run(args: argparse.Namespace) -> None:
         sv_panel=carriers,
         sv_em=args.sv_em,
         sv_em_iters=args.sv_em_iters,
+        summary_json=getattr(args, "summary_json", None),
+    )
+
+
+def _add_logging_args(ap: argparse.ArgumentParser, *, is_root: bool = False) -> None:
+    default_level = "INFO" if is_root else argparse.SUPPRESS
+    default_bool = False if is_root else argparse.SUPPRESS
+    default_file = None if is_root else argparse.SUPPRESS
+    ap.add_argument(
+        "--log-level",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        default=default_level,
+        help="Console/file logging level (default: INFO)",
+    )
+    ap.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        default=default_bool,
+        help="Enable verbose DEBUG logging",
+    )
+    ap.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        default=default_bool,
+        help="Only show warnings and errors on stdout",
+    )
+    ap.add_argument(
+        "--log-file",
+        default=default_file,
+        help="Optional log file path (appends timestamped logs in UTF-8)",
     )
 
 
@@ -465,6 +536,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Haplotype-aware allele dosage calling for autopolyploids from low-depth sequencing.",
     )
     ap.add_argument("--version", action="version", version=f"polydose {__version__}")
+    _add_logging_args(ap, is_root=True)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     # panel
@@ -476,6 +548,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pan.add_argument("--sites", help="Restrict output to sites in TSV (chrom pos ref alt)")
     p_pan.add_argument("--keep-nested", action="store_true", help="Keep records with INFO/LV > 0")
     p_pan.add_argument("--keep-monomorphic", action="store_true", help="Keep sites with no ALT allele in panel")
+    _add_logging_args(p_pan)
     p_pan.set_defaults(func=cmd_panel)
 
     # index
@@ -496,6 +569,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_idx.add_argument("--lw", type=int, default=15)
     p_idx.add_argument("--threads", type=int, default=8)
     p_idx.add_argument("--force", action="store_true")
+    _add_logging_args(p_idx)
     p_idx.set_defaults(func=cmd_index)
 
     # count
@@ -507,8 +581,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_cnt.add_argument("--fq", nargs="+", help="Single-sample FASTQ file(s) (.fq/.fq.gz)")
     p_cnt.add_argument("--sample", help="Sample name for --fq")
     p_cnt.add_argument("--cache-dir", required=True, help="Output cache directory for .counts.npz / .obs.npz")
+    p_cnt.add_argument("--summary-json", help="Optional path to write machine-readable JSON run summary")
     _add_kwin_args(p_cnt)
     _add_sv_args(p_cnt, count_only=True)
+    _add_logging_args(p_cnt)
     p_cnt.set_defaults(func=cmd_count)
 
     # learn
@@ -525,7 +601,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_lrn.add_argument("--iters", type=int, default=6, help="EM iterations (default: 6)")
     p_lrn.add_argument("--em-max-samples", type=int, default=0, help="Max deepest samples to use for EM (0 = all)")
     p_lrn.add_argument("--resume", action="store_true", help="Resume from existing --out q.tsv")
+    p_lrn.add_argument("--summary-json", help="Optional path to write machine-readable JSON run summary")
     _add_hmm_args(p_lrn)
+    _add_logging_args(p_lrn)
     p_lrn.set_defaults(func=cmd_learn)
 
     # call
@@ -542,8 +620,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_cal.add_argument("--no-freeze-panel", action="store_true", help="Use q directly without pinning known 0/1 panel alleles")
     p_cal.add_argument("--site-only", action="store_true", help="Use count emissions even if .obs.npz exists")
     p_cal.add_argument("--out", required=True, help="Output VCF path (.vcf or .vcf.gz)")
+    p_cal.add_argument("--summary-json", help="Optional path to write machine-readable JSON run summary")
     _add_hmm_args(p_cal, can_estimate_copy_mismatch=True)
     _add_sv_args(p_cal)
+    _add_logging_args(p_cal)
     p_cal.set_defaults(func=cmd_call)
 
     # run (end-to-end)
@@ -571,18 +651,51 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--em-max-samples", type=int, default=0, help="Max deepest samples for EM (0 = all)")
     p_run.add_argument("--resume-em", action="store_true", help="Resume EM from <work-dir>/panel_learned.q.tsv")
     p_run.add_argument("--no-freeze-panel", action="store_true", help="Do not pin original 0/1 panel entries when calling")
+    p_run.add_argument("--summary-json", help="Optional path to write machine-readable JSON run summary")
     _add_kwin_args(p_run)
     _add_hmm_args(p_run, can_estimate_copy_mismatch=True)
     _add_sv_args(p_run)
+    _add_logging_args(p_run)
     p_run.set_defaults(func=cmd_run)
 
     return ap
 
 
+def _rust_status_label() -> str:
+    if not rust_available():
+        return "unavailable"
+    abi = rust_abi_version()
+    lib = rust_library_path()
+    abi_str = f"abi={abi}" if abi is not None else "abi=?"
+    return f"available({abi_str},path={lib})" if lib is not None else f"available({abi_str})"
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
-    args.func(args)
+    configure_logging(
+        level=args.log_level,
+        log_file=args.log_file,
+        quiet=args.quiet,
+        verbose=args.verbose,
+    )
+    logger.info(
+        "[polydose] version=%s cmd=%s python=%s numpy=%s rust_hmm=%s",
+        __version__,
+        args.cmd,
+        platform.python_version(),
+        np.__version__,
+        _rust_status_label(),
+    )
+    try:
+        args.func(args)
+    except SystemExit:
+        raise
+    except Exception:
+        logger.exception("[polydose] command %s failed", args.cmd)
+        raise
+    finally:
+        flush_logs()
 
 
 if __name__ == "__main__":

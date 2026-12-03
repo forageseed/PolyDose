@@ -84,6 +84,15 @@ def rust_library_path() -> Path | None:
         return None
 
 
+def rust_abi_version() -> int | None:
+    """Return the loaded Rust HMM ABI version, or None when unavailable."""
+    try:
+        lib = _load_library(os.getenv("POLYDOSE_HMM_LIB"))
+        return int(lib.pd_hmm_abi_version())
+    except OSError:
+        return None
+
+
 def _array(value: np.ndarray, shape: tuple[int, ...], name: str, dtype=np.float32) -> np.ndarray:
     result = np.require(value, dtype=dtype, requirements=("C", "A"))
     if result.shape != shape:
