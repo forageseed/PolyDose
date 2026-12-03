@@ -230,3 +230,23 @@ def test_beam_depth_guard_keeps_remaining_linked_observations():
     count = infer.call_sample(alt, depth, xr, xs, rho, median_depth=2)
     np.testing.assert_array_equal(post, masked)
     assert np.max(np.abs(post - count)) > 1e-3
+
+
+def test_native_beam_keeps_uniform_proposals_when_local_mass_is_zero():
+    from polydose._hmm_rust import call_rust_beam
+
+    rng = np.random.default_rng(742)
+    sites, haps, ploidy = 45, 12, 6
+    q = rng.uniform(0.03, 0.97, size=(sites, haps)).astype(np.float32)
+    depth = rng.poisson(2.0, sites)
+    alt = rng.binomial(depth, 0.29)
+    rho = np.ones(sites, dtype=np.float32)
+    want_states = dict.fromkeys((0, 15, sites - 1))
+    got_states = dict.fromkeys(want_states)
+    kwargs = dict(unif=1.0, beam_max_states=32, beam_mass=0.999)
+    want = call_chunk_pruned(alt, depth, q, rho, ploidy, state_posteriors=want_states, **kwargs)
+    got = call_rust_beam(alt, depth, q, rho, ploidy, state_posteriors=got_states, **kwargs)
+    np.testing.assert_allclose(want, got, atol=1e-5, rtol=0.0)
+    for site in want_states:
+        np.testing.assert_array_equal(want_states[site][0], got_states[site][0])
+        np.testing.assert_allclose(want_states[site][1], got_states[site][1], atol=1e-5, rtol=0.0)
