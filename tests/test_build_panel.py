@@ -132,6 +132,26 @@ def test_del_and_reverse_strand_ins_breakpoints_roundtrip(tmp_path: Path) -> Non
     assert result["sv_sites_written"] == 2
 
 
+@pytest.mark.parametrize("include_sv", [False, True])
+def test_reusing_prefix_without_sv_preserves_previous_panel(tmp_path: Path, include_sv: bool) -> None:
+    fa, ref = _reference(tmp_path)
+    pafs = _write_pafs(tmp_path, {
+        "h1": _paf(ref),
+        "h2": _paf(ref, snps=[(80, _different(ref[80]))], deletions=[(145, 205)]),
+    })
+    prefix = tmp_path / "existing"
+    result = build_panel.build_panel_from_pafs(fa, pafs, prefix, min_aln_len=100)
+    assert result["sv_sites_written"] == 1
+    outputs = [Path(result[key]) for key in ("sites_path", "panel_path", "sv_sites_path", "sv_panel_path")]
+    committed = [path.read_bytes() for path in outputs]
+    pafs["h2"].write_text(_paf(ref, snps=[(230, _different(ref[230]))]), encoding="ascii")
+
+    with pytest.raises(FileExistsError, match="already has SV tables"):
+        build_panel.build_panel_from_pafs(fa, pafs, prefix, min_aln_len=100, include_sv=include_sv)
+
+    assert [path.read_bytes() for path in outputs] == committed
+
+
 def test_cs_operations_and_incomplete_paf(tmp_path: Path) -> None:
     assert list(build_panel.parse_cs_tag(":10=ACGT*ag+ct-ag~gt25ag")) == [
         (":", 10), ("=", b"ACGT"), ("*", b"AG"), ("+", b"CT"), ("-", b"AG"), ("~", 25),

@@ -330,7 +330,8 @@ def build_panel_from_pafs(
     SNPs are biallelic among consensus-mapped haplotypes. Conflicting maps,
     gaps and uncovered cells are NA. SVs identify exact gap alleles and use
     reference-defined 15+15 bp windows. Nearby incompatible gaps are treated
-    as unknown. Empty SV sets produce no SV files.
+    as unknown. Empty or disabled SV sets produce no SV files. If the
+    output prefix already has SV tables, use a new prefix for those runs.
     """
     if not 0 <= min_mapq < 255 or min_aln_len < 1 or not 1 <= min_sv_len <= max_sv_len:
         raise ValueError("Invalid alignment or SV length thresholds")
@@ -391,6 +392,13 @@ def build_panel_from_pafs(
                 raise ValueError(f"PAF targets absent from reference: {', '.join(sorted(absent))}")
             if not stats["sites_written"]:
                 raise ValueError("No usable biallelic SNPs were found in the selected reference region")
+        if not stats["sv_sites_written"] and any(
+            paths[kind].exists() or paths[kind].is_symlink() for kind in ("sv_sites", "sv_panel")
+        ):
+            raise FileExistsError(
+                f"Output prefix {prefix} already has SV tables, but this run will not publish SV rows. "
+                "Use a new output prefix."
+            )
         for kind, path in paths.items():
             written = kind in ("sites", "panel") or stats["sv_sites_written"] > 0
             stats[kind + "_path"] = str(path) if written else None
