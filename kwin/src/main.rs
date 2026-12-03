@@ -9,6 +9,8 @@
 //! Read: anchor k-mers vote for (strand, diagonal); best diagonals with >= MIN_HITS total votes and
 //! >= KWIN_GROUP_HITS group votes place the read ungapped; each covered site is judged locally (+-KWIN_LW bp)
 //! on that diagonal. Base quality >= MINQ adds one ref or alt count; mate pairs count once per site.
+//! A single diagonal supported by disjoint anchors can extend to a site without a nearby seed when
+//! the intervening sequence also passes the local mismatch check.
 //!
 //! usage: kwin <ref.fa> <sites.tsv: chrom pos ref alt> [k=25] [flank=150] [max_mm=4] [min_hits=2] [minq=20] [threads=8]
 //! reads: FASTQ on stdin (any mate order). output (stdout): chrom pos ref_count alt_count
@@ -555,6 +557,7 @@ fn main() {
     let obs_path = std::env::var("KWIN_READS").ok().filter(|s| !s.is_empty());
     let want_obs = obs_path.is_some();
     let obs: Mutex<Vec<(u64, u32, u8)>> = Mutex::new(Vec::new());
+    let extended_obs: Mutex<Vec<(u64, u32, u8)>> = Mutex::new(Vec::new());
     let comp = |b: u8| match b {
         b'A' => b'T',
         b'C' => b'G',
@@ -602,6 +605,7 @@ fn main() {
         let mut placed = false;
         let mut rejected = false;
         let mut my_obs: Vec<(u64, u32, u8)> = Vec::new();
+        let mut my_extended_obs: Vec<(u64, u32, u8)> = Vec::new();
         for ((same, diag), hits) in &gl {
             if hits.len() < group_hits {
                 continue;
@@ -653,16 +657,39 @@ fn main() {
             }
             let lo = site_pos.partition_point(|&p| p < start);
             let hi = site_pos.partition_point(|&p| p < end);
+            // On one diagonal, genomic seed starts are monotonic in read order. The two
+            // extremes can only be disjoint if they cover at least k bases of separation.
+            let can_extend = hits.len() == total
+                && hits[0].abs_diff(hits[hits.len() - 1]) >= k as u64;
             for si in lo..hi {
                 let sp = site_pos[si];
-                if !hits
-                    .iter()
-                    .any(|&a| (a as usize) <= sp + lw && a as usize + k + lw > sp)
-                {
-                    continue;
-                }
                 let wlo = sp.saturating_sub(lw).max(start);
                 let whi = (sp + lw + 1).min(end);
+                let near_anchor = hits
+                    .iter()
+                    .any(|&a| (a as usize) < whi && a as usize + k > wlo);
+                let (wlo, whi) = if near_anchor {
+                    (wlo, whi)
+                } else if can_extend {
+                    // A seed-free gap must pass the same mismatch limit as the local window.
+                    // Check the bridge to the closest trusted seed in addition to that window.
+                    let (_, bounds) = hits
+                        .iter()
+                        .map(|&a| {
+                            let a = a as usize;
+                            let a_end = a + k;
+                            if a_end <= wlo {
+                                (wlo - a_end, (a_end, whi))
+                            } else {
+                                (a - whi, (wlo, a))
+                            }
+                        })
+                        .min_by_key(|(gap, _)| *gap)
+                        .unwrap();
+                    bounds
+                } else {
+                    continue;
+                };
                 let mut mm = 0usize;
                 let mut ki = known_pos.partition_point(|&p| p < wlo);
                 for rp in wlo..whi {
@@ -698,6 +725,11 @@ fn main() {
                 if b != sites[si].r && b != sites[si].a {
                     continue;
                 }
+                let observation = (h, si as u32, (b == sites[si].a) as u8);
+                if !near_anchor {
+                    my_extended_obs.push(observation);
+                    continue;
+                }
                 if !seen[(h as usize ^ si) % SH]
                     .lock()
                     .unwrap()
@@ -712,7 +744,7 @@ fn main() {
                     alt_cnt[si].fetch_add(1, Ordering::Relaxed);
                 }
                 if want_obs {
-                    my_obs.push((h, si as u32, (b == sites[si].a) as u8));
+                    my_obs.push(observation);
                 }
             }
         }
@@ -723,6 +755,9 @@ fn main() {
         }
         if !my_obs.is_empty() {
             obs.lock().unwrap().extend(my_obs);
+        }
+        if !my_extended_obs.is_empty() {
+            extended_obs.lock().unwrap().extend(my_extended_obs);
         }
     };
 
@@ -807,6 +842,28 @@ fn main() {
         drop(tx);
     });
 
+    // Extended observations only fill gaps. A mate with a near anchor takes
+    // precedence regardless of FASTQ order, and conflicting extensions are ignored.
+    let mut ext = extended_obs.into_inner().unwrap();
+    ext.sort_unstable();
+    let mut observed = obs.into_inner().unwrap();
+    let mut n_extended = 0usize;
+    for group in ext.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
+        let (h, si, allele) = group[0];
+        let site = si as usize;
+        if allele != group[group.len() - 1].2
+            || seen[(h as usize ^ site) % SH].lock().unwrap().contains(&(h, si))
+        {
+            continue;
+        }
+        let counts = if allele == 0 { &ref_cnt } else { &alt_cnt };
+        counts[site].fetch_add(1, Ordering::Relaxed);
+        if want_obs {
+            observed.push(group[0]);
+        }
+        n_extended += 1;
+    }
+
     let mut out = BufWriter::new(io::stdout().lock());
     for (i, s) in sites.iter().enumerate() {
         writeln!(
@@ -820,18 +877,18 @@ fn main() {
         .unwrap();
     }
     if let Some(p) = obs_path {
-        let mut o = obs.into_inner().unwrap();
-        o.sort_unstable();
+        observed.sort_unstable();
         let mut w = BufWriter::new(std::fs::File::create(p).expect("KWIN_READS"));
-        for (h, si, a) in &o {
+        for (h, si, a) in &observed {
             writeln!(w, "{:016x}\t{}\t{}", h, si, a).unwrap();
         }
     }
     eprintln!(
-        "[kwin] reads={} placed={} rejected_mm={} total_secs={:.1}",
+        "[kwin] reads={} placed={} rejected_mm={} total_secs={:.1} extended_anchor_obs={}",
         n_reads.load(Ordering::Relaxed),
         n_placed.load(Ordering::Relaxed),
         n_rej.load(Ordering::Relaxed),
-        t0.elapsed().as_secs_f64()
+        t0.elapsed().as_secs_f64(),
+        n_extended
     );
 }
