@@ -98,22 +98,35 @@ def make_chunks(
         return []
     if chunk_size <= 0 or (s_end - s_start) <= chunk_size:
         return [(s_start, s_end, s_start, s_end)]
+    return [
+        _extend_chunk(s_start, s_end, c0, min(s_end, c0 + chunk_size), overlap, pos, lam, max_overlap_snps)
+        for c0 in range(s_start, s_end, chunk_size)
+    ]
+
+
+def _extend_chunk(
+    s_start: int,
+    s_end: int,
+    c0: int,
+    c1: int,
+    overlap: int,
+    pos: np.ndarray | None,
+    lam: float,
+    max_overlap_snps: int = 2000,
+) -> tuple[int, int, int, int]:
+    """Apply the same chromosome-bounded overlap to an arbitrary SNP core."""
+    e0 = max(s_start, c0 - overlap)
+    e1 = min(s_end, c1 + overlap)
     min_bp = (5.0 / lam) if (pos is not None and lam > 0) else 0.0
     cap = max(overlap, max_overlap_snps)
-    chunks: list[tuple[int, int, int, int]] = []
-    for c0 in range(s_start, s_end, chunk_size):
-        c1 = min(s_end, c0 + chunk_size)
-        e0 = max(s_start, c0 - overlap)
-        e1 = min(s_end, c1 + overlap)
-        if pos is not None and min_bp > 0.0:
-            c0_bp = int(pos[c0 - s_start])
-            while e0 > s_start and (c0 - e0) < cap and (c0_bp - int(pos[e0 - s_start])) < min_bp:
-                e0 -= 1
-            c1_bp = int(pos[c1 - 1 - s_start])
-            while e1 < s_end and (e1 - c1) < cap and (int(pos[e1 - 1 - s_start]) - c1_bp) < min_bp:
-                e1 += 1
-        chunks.append((e0, e1, c0, c1))
-    return chunks
+    if pos is not None and min_bp > 0.0:
+        c0_bp = int(pos[c0 - s_start])
+        while e0 > s_start and (c0 - e0) < cap and (c0_bp - int(pos[e0 - s_start])) < min_bp:
+            e0 -= 1
+        c1_bp = int(pos[c1 - 1 - s_start])
+        while e1 < s_end and (e1 - c1) < cap and (int(pos[e1 - 1 - s_start]) - c1_bp) < min_bp:
+            e1 += 1
+    return e0, e1, c0, c1
 
 
 def prepare_panel_arrays(
@@ -163,6 +176,8 @@ def em_chunk_batch(
     ploidy: int = 4,
     seq_err: float = DEFAULT_SEQ_ERR,
     unif: float = DEFAULT_UNIF,
+    *,
+    likelihoods: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Run forward-backward on one chunk x sample batch and return (num, den) EM sufficient statistics."""
     sc, b = alt.shape
@@ -171,6 +186,8 @@ def em_chunk_batch(
     lf, l1f = _dosage_freq_logs(ploidy, seq_err)
 
     def lik(t: int) -> np.ndarray:
+        if likelihoods is not None:
+            return likelihoods[t]
         ref = np.maximum(depth[t] - alt[t], 0.0)
         ll = lf[:, None] * alt[t][None] + l1f[:, None] * ref[None]
         return np.exp(ll - ll.max(0)).astype(np.float32)
@@ -228,6 +245,9 @@ def call_chunk_reads(
     read_err: float = DEFAULT_READ_ERR,
     seq_err: float = DEFAULT_SEQ_ERR,
     unif: float = DEFAULT_UNIF,
+    *,
+    likelihoods: np.ndarray | None = None,
+    state_posteriors: dict[int, tuple[np.ndarray, np.ndarray] | None] | None = None,
 ) -> np.ndarray:
     """Run read-level polyploid Li-Stephens HMM on one sample over a chunk; returns (Sc, ploidy+1) posterior."""
     sc = len(Xr_chunk)
@@ -271,10 +291,15 @@ def call_chunk_reads(
     for t in range(sc - 1, -1, -1):
         g = alpha[t] * beta
         g /= max(float(g.sum()), 1e-30)
-        a_val = float(alt_t[t])
-        ref_val = max(float(depth_t[t]) - a_val, 0.0)
-        ll = lf * a_val + l1f * ref_val
-        L = np.exp(ll - ll.max()).astype(np.float32)
+        if state_posteriors is not None and t in state_posteriors:
+            state_posteriors[t] = (C, g)
+        if likelihoods is None:
+            a_val = float(alt_t[t])
+            ref_val = max(float(depth_t[t]) - a_val, 0.0)
+            ll = lf * a_val + l1f * ref_val
+            L = np.exp(ll - ll.max()).astype(np.float32)
+        else:
+            L = likelihoods[t]
         Pd = dosage_given_state(Xs_chunk[t], C, ploidy)
         cond = Pd * L[None, :]
         cond /= np.maximum(cond.sum(1, keepdims=True), 1e-30)
@@ -299,13 +324,20 @@ def call_chunk_site(
     ploidy: int = 4,
     seq_err: float = DEFAULT_SEQ_ERR,
     unif: float = DEFAULT_UNIF,
+    *,
+    likelihoods: np.ndarray | None = None,
+    state_posteriors: dict[int, tuple[np.ndarray, np.ndarray] | None] | None = None,
 ) -> np.ndarray:
     """Run site-level polyploid Li-Stephens HMM on a batch of samples; returns (Sc, ploidy+1, B) posterior."""
     sc, b = alt.shape
+    if state_posteriors is not None and b != 1:
+        raise ValueError("Requesting state posteriors requires a single sample")
     kst = len(C)
     lf, l1f = _dosage_freq_logs(ploidy, seq_err)
 
     def lik(t: int) -> np.ndarray:
+        if likelihoods is not None:
+            return likelihoods[t]
         ref = np.maximum(depth[t] - alt[t], 0.0)
         ll = lf[:, None] * alt[t][None] + l1f[:, None] * ref[None]
         return np.exp(ll - ll.max(0)).astype(np.float32)
@@ -331,6 +363,8 @@ def call_chunk_site(
         E = Pd @ L
         g = alpha[t] * beta
         g /= np.maximum(g.sum(0, keepdims=True), 1e-30)
+        if state_posteriors is not None and t in state_posteriors:
+            state_posteriors[t] = (C, g[:, 0])
         P = (Pd.T @ (g / np.maximum(E, 1e-30))) * L
         post[t] = P / np.maximum(P.sum(0, keepdims=True), 1e-30)
         if t > 0:

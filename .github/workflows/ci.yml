@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.10"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.12"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            kwin -> target
+            rust_hmm -> target
+
+      - name: Build and test Rust crates
+        run: |
+          cargo test --locked --manifest-path kwin/Cargo.toml
+          cargo build --locked --release --manifest-path kwin/Cargo.toml
+          cargo test --locked --manifest-path rust_hmm/Cargo.toml
+          cargo build --locked --release --manifest-path rust_hmm/Cargo.toml
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Python package
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run pytest
+        run: pytest -v
+
+      - name: Run CLI smoke test on bundled tiny example
+        shell: bash
+        run: |
+          polydose --version
+          SMOKE_DIR="${RUNNER_TEMP}/tiny-smoke"
+          rm -rf "${SMOKE_DIR}"
+          polydose run \
+            --ref examples/tiny_tetraploid/ref.fa \
+            --sites examples/tiny_tetraploid/sites.tsv \
+            --panel examples/tiny_tetraploid/panel.tsv \
+            --samplesheet examples/tiny_tetraploid/samples.tsv \
+            --work-dir "${SMOKE_DIR}/work" \
+            --out "${SMOKE_DIR}/tiny.vcf.gz" \
+            --ploidy 4 \
+            --em-mode fixed \
+            --threads 2 \
+            --jobs 1 \
+            --kwin-threads 2
+          test -s "${SMOKE_DIR}/tiny.vcf.gz"

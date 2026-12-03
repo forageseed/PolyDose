@@ -1,0 +1,590 @@
+use rayon::prelude::*;
+
+use crate::transition::Model;
+
+const FLOOR: f32 = 1e-30;
+const CHECKPOINT_SPAN: usize = 128;
+const CLASS_CACHE_LIMIT: usize = 96 * 1024 * 1024;
+
+struct Classes {
+    high: Vec<u8>,
+    table: Vec<f32>,
+    idx: usize,
+}
+
+pub struct Panel<'a> {
+    model: &'a Model,
+    q: &'a [f32],
+    classes: Vec<Option<Classes>>,
+    codes: Vec<u8>,
+    cache_complete: bool,
+}
+
+fn convolve(row: &mut [f32], probabilities: impl Iterator<Item = f32>) {
+    row.fill(0.0);
+    row[0] = 1.0;
+    for (copy, probability) in probabilities.enumerate() {
+        for dose in (1..=copy + 1).rev() {
+            row[dose] = row[dose] * (1.0 - probability) + row[dose - 1] * probability;
+        }
+        row[0] *= 1.0 - probability;
+    }
+}
+
+fn state_classes(model: &Model, alleles: &[u8], out: &mut [u8]) {
+    if model.ploidy == 4 {
+        for (v, copies) in out.iter_mut().zip(model.states.chunks_exact(4)) {
+            *v = alleles[copies[0]] + alleles[copies[1]] + alleles[copies[2]] + alleles[copies[3]];
+        }
+    } else {
+        for (v, copies) in out.iter_mut().zip(model.states.chunks_exact(model.ploidy)) {
+            *v = copies.iter().map(|&h| alleles[h]).sum();
+        }
+    }
+}
+
+impl<'a> Panel<'a> {
+    pub fn new(model: &'a Model, q: &'a [f32], parallel: bool) -> Self {
+        let width = model.ploidy + 1;
+        let mut classes = Vec::new();
+        let mut binary = 0;
+        for row in q.chunks_exact(model.haps) {
+            // Common phased panels have just theta and 1-theta in a row.
+            // Their dosage distribution only depends on the number of second alleles.
+            let first = row[0];
+            let other = row.iter().copied().find(|&p| p != first).unwrap_or(first);
+            if model.ploidy <= u8::MAX as usize && row.iter().all(|&p| p == first || p == other) {
+                let high = row.iter().map(|&p| u8::from(p != first)).collect::<Vec<_>>();
+                let mut table = vec![0.0; width * width];
+                for (d, probs) in table.chunks_exact_mut(width).enumerate() {
+                    convolve(probs, (0..model.ploidy).map(|i| if i < d { other } else { first }));
+                }
+                classes.push(Some(Classes { high, table, idx: binary }));
+                binary += 1;
+            } else {
+                classes.push(None);
+            }
+        }
+        let cache_complete = binary.saturating_mul(model.len()) <= CLASS_CACHE_LIMIT;
+        let mut codes = Vec::new();
+        if cache_complete && binary > 0 {
+            codes.resize(binary * model.len(), 0);
+            let rows = classes.iter().flatten().collect::<Vec<_>>();
+            if parallel {
+                codes.par_chunks_exact_mut(model.len()).zip(rows.par_iter()).for_each(|(out, class)| {
+                    state_classes(model, &class.high, out);
+                });
+            } else {
+                for (out, class) in codes.chunks_exact_mut(model.len()).zip(rows) {
+                    state_classes(model, &class.high, out);
+                }
+            }
+        }
+        Self { model, q, classes, codes, cache_complete }
+    }
+
+    pub fn row(&self, site: usize) -> &[f32] {
+        &self.q[site * self.model.haps..(site + 1) * self.model.haps]
+    }
+
+    fn at<'s>(&'s self, site: usize, scratch: &'s mut [u8]) -> Site<'s> {
+        if let Some(class) = &self.classes[site] {
+            let codes = if self.cache_complete {
+                &self.codes[class.idx * self.model.len()..(class.idx + 1) * self.model.len()]
+            } else {
+                state_classes(self.model, &class.high, scratch);
+                scratch
+            };
+            Site::Binned { codes, table: &class.table }
+        } else {
+            Site::General(self.row(site))
+        }
+    }
+}
+
+enum Site<'a> {
+    Binned { codes: &'a [u8], table: &'a [f32] },
+    General(&'a [f32]),
+}
+
+fn dot(row: &[f32], likelihood: &[f32]) -> f32 {
+    row.iter().zip(likelihood).map(|(&a, &b)| a * b).sum()
+}
+
+fn dot_precise(row: &[f32], likelihood: &[f32]) -> f64 {
+    row.iter().zip(likelihood).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum()
+}
+
+fn add_conditioned(
+    row: &[f32],
+    likelihood: &[f32],
+    mass: f64,
+    accum: &mut [f64],
+    unsupported: &mut [f64],
+) {
+    let approx = dot(row, likelihood);
+    let normalizer = if approx < f32::MIN_POSITIVE {
+        dot_precise(row, likelihood)
+    } else {
+        f64::from(approx)
+    };
+    let (out, weight) = if normalizer > 0.0 {
+        (accum, mass / normalizer)
+    } else {
+        // Fragment messages can still support a state whose count model has no mass.
+        (unsupported, mass)
+    };
+    for (sum, &p) in out.iter_mut().zip(row) {
+        *sum += weight * f64::from(p);
+    }
+}
+
+impl Site<'_> {
+    fn emissions(
+        &self,
+        model: &Model,
+        likelihood: &[f32],
+        out: &mut [f32],
+        dosage: &mut [f32],
+        class_emissions: &mut [f32],
+    ) {
+        match self {
+            Self::Binned { codes, table } => {
+                for (value, row) in class_emissions.iter_mut().zip(table.chunks_exact(model.ploidy + 1)) {
+                    *value = dot(row, likelihood);
+                }
+                for (value, &class) in out.iter_mut().zip(*codes) {
+                    *value = class_emissions[class as usize];
+                }
+            }
+            Self::General(q) => {
+                for (value, state) in out.iter_mut().zip(model.states.chunks_exact(model.ploidy)) {
+                    convolve(dosage, state.iter().map(|&h| q[h]));
+                    *value = dot(dosage, likelihood);
+                }
+            }
+        }
+    }
+
+    /// Rescale using the exact dot products of the float32 inputs when the
+    /// entire prediction has tiny likelihood. Zero-prediction states cannot
+    /// contribute to smoothing at this site or earlier.
+    fn rescale_emissions(
+        &self,
+        model: &Model,
+        likelihood: &[f32],
+        predicted: &[f32],
+        out: &mut [f32],
+        dosage: &mut [f32],
+        work: &mut [f64],
+        class_mass: &mut [f64],
+    ) {
+        match self {
+            Self::Binned { codes, table } => {
+                for (value, row) in class_mass.iter_mut().zip(table.chunks_exact(model.ploidy + 1)) {
+                    *value = dot_precise(row, likelihood);
+                }
+                for (value, &class) in work.iter_mut().zip(*codes) {
+                    *value = class_mass[class as usize];
+                }
+            }
+            Self::General(q) => {
+                for (value, state) in work.iter_mut().zip(model.states.chunks_exact(model.ploidy)) {
+                    convolve(dosage, state.iter().map(|&h| q[h]));
+                    *value = dot_precise(dosage, likelihood);
+                }
+            }
+        }
+        let peak = predicted.iter().zip(work.iter_mut()).map(|(&prior, value)| {
+            if prior == 0.0 {
+                *value = 0.0;
+            }
+            *value
+        }).fold(0.0, f64::max);
+        if peak > 0.0 {
+            for (value, &mass) in out.iter_mut().zip(work.iter()) {
+                *value = (mass / peak) as f32;
+            }
+        } else {
+            out.fill(0.0);
+        }
+    }
+
+    fn posterior(
+        &self,
+        model: &Model,
+        likelihood: &[f32],
+        alpha: &[f32],
+        beta: &[f32],
+        out: &mut [f32],
+        dosage: &mut [f32],
+        accum: &mut [f64],
+        class_mass: &mut [f64],
+        unsupported: &mut [f64],
+    ) -> bool {
+        accum.fill(0.0);
+        unsupported.fill(0.0);
+        match self {
+            Self::Binned { codes, table } => {
+                class_mass.fill(0.0);
+                for ((&a, &b), &class) in alpha.iter().zip(beta).zip(*codes) {
+                    class_mass[class as usize] += f64::from(a) * f64::from(b);
+                }
+                for (&mass, row) in class_mass.iter().zip(table.chunks_exact(model.ploidy + 1)) {
+                    add_conditioned(row, likelihood, mass, accum, unsupported);
+                }
+            }
+            Self::General(q) => {
+                for ((&a, &b), state) in alpha.iter().zip(beta).zip(model.states.chunks_exact(model.ploidy)) {
+                    if a == 0.0 || b == 0.0 {
+                        continue;
+                    }
+                    convolve(dosage, state.iter().map(|&h| q[h]));
+                    let mass = f64::from(a) * f64::from(b);
+                    add_conditioned(dosage, likelihood, mass, accum, unsupported);
+                }
+            }
+        }
+        let sum: f64 = accum.iter_mut().zip(likelihood).zip(unsupported.iter()).map(|((value, &lik), &prior)| {
+            *value = *value * f64::from(lik) + prior;
+            *value
+        }).sum();
+        if sum == 0.0 {
+            return false;
+        }
+        for (value, &mass) in out.iter_mut().zip(accum.iter()) {
+            *value = (mass / sum) as f32;
+        }
+        true
+    }
+}
+
+pub struct Reads {
+    fragment_probs: Vec<Vec<Vec<f32>>>,
+}
+
+impl Reads {
+    pub fn new(model: &Model, q: &[f32], obs_ids: &[u64], sites: &[u64], alleles: &[u8], read_err: f32) -> Self {
+        let mut fragment_probs = vec![Vec::new(); q.len() / model.haps];
+        let mut start = 0;
+        while start < obs_ids.len() {
+            let mut end = start + 1;
+            while end < obs_ids.len() && obs_ids[end] == obs_ids[start] {
+                end += 1;
+            }
+            let mut log_prob = vec![0.0; model.haps];
+            for i in start..end {
+                let row = &q[sites[i] as usize * model.haps..][..model.haps];
+                for (log, &alt_prob) in log_prob.iter_mut().zip(row) {
+                    let p = if alleles[i] == 1 { alt_prob } else { 1.0 - alt_prob };
+                    *log += (p * (1.0 - read_err) + (1.0 - p) * read_err).max(FLOOR).ln();
+                }
+            }
+            let max = log_prob.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            for value in &mut log_prob {
+                *value = (*value - max).exp();
+            }
+            let anchor = sites[start + (end - start) / 2] as usize;
+            fragment_probs[anchor].push(log_prob);
+            start = end;
+        }
+        Self { fragment_probs }
+    }
+
+    fn emissions(&self, model: &Model, site: usize, out: &mut [f32]) {
+        let fragments = &self.fragment_probs[site];
+        if fragments.is_empty() {
+            out.fill(1.0);
+            return;
+        }
+        out.fill(0.0);
+        for p in fragments {
+            for (value, copies) in out.iter_mut().zip(model.states.chunks_exact(model.ploidy)) {
+                let summed: f32 = copies.iter().map(|&h| p[h]).sum();
+                *value += (summed / model.ploidy as f32).max(FLOOR).ln();
+            }
+        }
+        let max = out.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        for value in out {
+            *value = (*value - max).exp();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Mode<'a> {
+    Site,
+    Read(&'a Reads),
+    Em { alt: &'a [f32], depth: &'a [f32] },
+}
+
+pub enum Output {
+    Post(Vec<f32>),
+    Em(Vec<[f64; 2]>),
+}
+
+/// Owns scratch space for one sample, with forward messages checkpointed between blocks.
+struct Pass<'a> {
+    panel: &'a Panel<'a>,
+    likelihood: &'a [f32],
+    rho: &'a [f32],
+    batch: usize,
+    sample: usize,
+    unif: f32,
+    mode: Mode<'a>,
+    prev: Vec<f32>,
+    beta: Vec<f32>,
+    scratch: Vec<f32>,
+    weighted: Vec<f64>,
+    margins: Vec<f64>,
+    codes: Vec<u8>,
+    dosage: Vec<f32>,
+    class_emissions: Vec<f32>,
+    dosage_accum: Vec<f64>,
+    class_mass: Vec<f64>,
+    unsupported: Vec<f64>,
+    flat_likelihood: Vec<f32>,
+    flat_beta: Vec<f32>,
+    membership: Vec<f64>,
+}
+
+fn normalize(values: &mut [f32]) -> f64 {
+    let normalizer: f64 = values.iter().map(|&v| f64::from(v)).sum();
+    if normalizer >= f64::from(f32::MIN_POSITIVE) {
+        let inv = (1.0 / normalizer) as f32;
+        for value in values {
+            *value *= inv;
+        }
+    } else if normalizer > 0.0 {
+        for value in values {
+            *value = (f64::from(*value) / normalizer) as f32;
+        }
+    }
+    normalizer
+}
+
+fn normalize_product(left: &[f32], right: &[f32], out: &mut [f32]) -> bool {
+    let normalizer = dot_precise(left, right);
+    if normalizer == 0.0 {
+        return false;
+    }
+    for ((value, &a), &b) in out.iter_mut().zip(left).zip(right) {
+        *value = ((f64::from(a) * f64::from(b)) / normalizer) as f32;
+    }
+    true
+}
+
+impl Pass<'_> {
+    fn forward(&mut self, t: usize, emissions: &mut [f32]) -> bool {
+        let model = self.panel.model;
+        let width = model.ploidy + 1;
+        let start = (t * self.batch + self.sample) * width;
+        let likelihood = &self.likelihood[start..start + width];
+        match self.mode {
+            Mode::Read(reads) => reads.emissions(model, t, emissions),
+            _ => self.panel.at(t, &mut self.codes).emissions(
+                model, likelihood, emissions, &mut self.dosage, &mut self.class_emissions,
+            ),
+        }
+        let rho = if t == 0 { 0.0 } else { self.rho[t] };
+        model.transition(
+            &self.prev, &mut self.scratch, &mut self.weighted, &mut self.margins, rho, self.unif, true,
+        );
+        for ((value, &prediction), &likelihood) in self.prev.iter_mut().zip(&self.scratch).zip(emissions.iter()) {
+            *value = prediction * likelihood;
+        }
+        if normalize(&mut self.prev) >= f64::from(f32::MIN_POSITIVE) {
+            return true;
+        }
+        if !matches!(self.mode, Mode::Read(_)) {
+            self.panel.at(t, &mut self.codes).rescale_emissions(
+                model, likelihood, &self.scratch, emissions, &mut self.dosage,
+                &mut self.weighted, &mut self.class_mass,
+            );
+        }
+        if normalize_product(&self.scratch, emissions, &mut self.prev) {
+            return true;
+        }
+        // The count (or fragment) observation is impossible on the current path.
+        // Ignore it consistently in both passes.
+        emissions.fill(1.0);
+        self.prev.copy_from_slice(&self.scratch);
+        normalize(&mut self.prev);
+        false
+    }
+
+    fn backward(&mut self, t: usize, emissions: &[f32]) {
+        if t == 0 {
+            return;
+        }
+        for ((value, &beta), &emission) in self.scratch.iter_mut().zip(&self.beta).zip(emissions) {
+            *value = beta * emission;
+        }
+        if !self.scratch.iter().any(|&v| v >= f32::MIN_POSITIVE)
+            && !normalize_product(&self.beta, emissions, &mut self.scratch)
+        {
+            self.scratch.copy_from_slice(&self.beta);
+        }
+        self.panel.model.transition(
+            &self.scratch, &mut self.beta, &mut self.weighted, &mut self.margins, self.rho[t], self.unif, false,
+        );
+        normalize(&mut self.beta);
+    }
+
+    fn record(&mut self, t: usize, alpha: &[f32], supported: bool, out: &mut Output) {
+        let model = self.panel.model;
+        match out {
+            Output::Post(post) => {
+                let width = model.ploidy + 1;
+                let start = (t * self.batch + self.sample) * width;
+                let likelihood = if supported || matches!(self.mode, Mode::Read(_)) {
+                    &self.likelihood[start..start + width]
+                } else {
+                    &self.flat_likelihood
+                };
+                let site = self.panel.at(t, &mut self.codes);
+                let row = &mut post[t * width..(t + 1) * width];
+                if !site.posterior(
+                    model, likelihood, alpha, &self.beta, row, &mut self.dosage,
+                    &mut self.dosage_accum, &mut self.class_mass, &mut self.unsupported,
+                ) {
+                    // Float32 forward and backward messages may have disjoint
+                    // support after extremely contradictory sites.
+                    site.posterior(
+                        model, likelihood, alpha, &self.flat_beta, row, &mut self.dosage,
+                        &mut self.dosage_accum, &mut self.class_mass, &mut self.unsupported,
+                    );
+                }
+            }
+            Output::Em(stat) => {
+                let Mode::Em { alt, depth } = self.mode else { unreachable!() };
+                let idx = t * self.batch + self.sample;
+                if depth[idx] == 0.0 || !supported {
+                    return;
+                }
+                self.membership.fill(0.0);
+                let mut mass = 0.0;
+                for ((&a, &b), copies) in alpha.iter().zip(&self.beta).zip(model.states.chunks_exact(model.ploidy)) {
+                    let weight = f64::from(a) * f64::from(b);
+                    mass += weight;
+                    for &hap in copies {
+                        self.membership[hap] += weight;
+                    }
+                }
+                if mass == 0.0 {
+                    return;
+                }
+                let q = self.panel.row(t);
+                let scale = 1.0 / (model.ploidy as f64 * mass);
+                let mut alt_mass = 0.0;
+                let mut ref_mass = 0.0;
+                for (&m, &p) in self.membership.iter().zip(q) {
+                    alt_mass += m * f64::from(p);
+                    ref_mass += m * (1.0 - f64::from(p));
+                }
+                let alt_scale = f64::from(alt[idx]) * scale / (scale * alt_mass).max(f64::from(FLOOR));
+                let ref_scale = f64::from((depth[idx] - alt[idx]).max(0.0)) * scale / (scale * ref_mass).max(f64::from(FLOOR));
+                for ((entry, &m), &p) in stat[t * model.haps..(t + 1) * model.haps]
+                    .iter_mut().zip(&self.membership).zip(q)
+                {
+                    let alt_part = m * f64::from(p) * alt_scale;
+                    let ref_part = m * (1.0 - f64::from(p)) * ref_scale;
+                    *entry = [alt_part, alt_part + ref_part];
+                }
+            }
+        }
+    }
+}
+
+pub fn run_sample(
+    panel: &Panel<'_>,
+    likelihood: &[f32],
+    rho: &[f32],
+    batch: usize,
+    sample: usize,
+    unif: f32,
+    mode: Mode<'_>,
+    anchor_sites: &[usize],
+    anchor_post: &mut [f32],
+) -> Output {
+    let model = panel.model;
+    let states = model.len();
+    let sites = rho.len();
+    let width = model.ploidy + 1;
+    let mut out = match mode {
+        Mode::Em { .. } => Output::Em(vec![[0.0; 2]; sites * model.haps]),
+        _ => Output::Post(vec![0.0; sites * width]),
+    };
+    if sites == 0 {
+        return out;
+    }
+    let uniform = 1.0f32 / states as f32;
+    let mut pass = Pass {
+        panel,
+        likelihood,
+        rho,
+        batch,
+        sample,
+        unif,
+        mode,
+        prev: vec![uniform; states],
+        beta: vec![uniform; states],
+        scratch: vec![0.0; states],
+        weighted: vec![0.0; states],
+        margins: vec![0.0; model.groups()],
+        codes: vec![0; states],
+        dosage: vec![0.0; width],
+        class_emissions: vec![0.0; width],
+        dosage_accum: vec![0.0; width],
+        class_mass: vec![0.0; width],
+        unsupported: vec![0.0; width],
+        flat_likelihood: vec![1.0; width],
+        flat_beta: vec![1.0; states],
+        membership: vec![0.0; model.haps],
+    };
+    let span = CHECKPOINT_SPAN.min(sites);
+    let blocks = sites.div_ceil(span);
+    let mut checkpoints = Vec::with_capacity((blocks - 1) * states);
+    let mut emissions = vec![0.0; span * states];
+    for t in 0..(blocks - 1) * span {
+        pass.forward(t, &mut emissions[..states]);
+        if (t + 1) % span == 0 {
+            checkpoints.extend_from_slice(&pass.prev);
+        }
+    }
+
+    let mut alpha = vec![0.0; span * states];
+    let mut supported = vec![true; span];
+    let mut next_anchor = anchor_sites.len();
+    for block in (0..blocks).rev() {
+        let start = block * span;
+        let block_sites = span.min(sites - start);
+        if block == 0 {
+            pass.prev.fill(uniform);
+        } else {
+            pass.prev.copy_from_slice(&checkpoints[(block - 1) * states..block * states]);
+        }
+        for (offset, support) in supported.iter_mut().take(block_sites).enumerate() {
+            let cells = offset * states..(offset + 1) * states;
+            *support = pass.forward(start + offset, &mut emissions[cells.clone()]);
+            alpha[cells].copy_from_slice(&pass.prev);
+        }
+        for offset in (0..block_sites).rev() {
+            let cells = offset * states..(offset + 1) * states;
+            let t = start + offset;
+            let alpha_t = &alpha[cells.clone()];
+            if next_anchor != 0 && anchor_sites[next_anchor - 1] == t {
+                next_anchor -= 1;
+                let row = &mut anchor_post[next_anchor * states..(next_anchor + 1) * states];
+                if !normalize_product(alpha_t, &pass.beta, row) {
+                    // Match dosage calling when the two float32 messages have disjoint support.
+                    row.copy_from_slice(alpha_t);
+                    normalize(row);
+                }
+            }
+            pass.record(t, alpha_t, supported[offset], &mut out);
+            pass.backward(t, &emissions[cells]);
+        }
+    }
+    out
+}

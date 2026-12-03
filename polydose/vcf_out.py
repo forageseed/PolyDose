@@ -7,12 +7,13 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Sequence
+from typing import Iterable, Sequence
 
 import numpy as np
 
 from . import __version__
 from .panel import Sites
+from .sv import SvSite, sv_vcf_info
 
 
 def format_gt_table(ploidy: int) -> list[str]:
@@ -55,6 +56,7 @@ class StreamingVcfWriter:
         ploidy: int = 4,
         contig_lengths: dict[str, int] | None = None,
         threads: int = 2,
+        include_sv: bool = False,
     ) -> None:
         self.out_path = Path(out_path)
         self.out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -86,9 +88,9 @@ class StreamingVcfWriter:
         else:
             self._text_fh = open(self.tmp_path, "w", encoding="utf-8", newline="\n")
 
-        self._write_header(contig_lengths)
+        self._write_header(contig_lengths, include_sv)
 
-    def _write_header(self, contig_lengths: dict[str, int] | None) -> None:
+    def _write_header(self, contig_lengths: dict[str, int] | None, include_sv: bool) -> None:
         assert self._text_fh is not None
         lines = [
             "##fileformat=VCFv4.2",
@@ -100,6 +102,14 @@ class StreamingVcfWriter:
                 lines.append(f"##contig=<ID={cname},length={contig_lengths[cname]}>")
             else:
                 lines.append(f"##contig=<ID={cname}>")
+        if include_sv:
+            lines.extend([
+                '##ALT=<ID=DEL,Description="Deletion">',
+                '##ALT=<ID=INS,Description="Insertion">',
+                '##INFO=<ID=SVTYPE,Number=1,Type=String,Description="Structural variant type">',
+                '##INFO=<ID=END,Number=1,Type=Integer,Description="End position of the variant">',
+                '##INFO=<ID=SVLEN,Number=.,Type=Integer,Description="Length difference between REF and ALT">',
+            ])
         lines.extend(
             [
                 '##INFO=<ID=NS,Number=1,Type=Integer,Description="Number of samples with data (DP > 0)">',
@@ -128,9 +138,49 @@ class StreamingVcfWriter:
         alt_chunk: np.ndarray,
     ) -> None:
         """Write VCF lines for site slice [s0, s1)."""
+        self._write_records(self._snp_records(s0, s1), post_chunk, ref_chunk, alt_chunk)
+
+    def _snp_records(self, start: int, stop: int) -> Iterable[tuple[str, int, str, str, str, str]]:
+        for i in range(start, stop):
+            yield (
+                self.sites.chroms[int(self.sites.chrom_idx[i])], int(self.sites.pos[i]),
+                self.sites.ids[i], self.sites.ref[i], self.sites.alt[i], "",
+            )
+
+    def write_mixed_chunk(
+        self,
+        s0: int,
+        s1: int,
+        post_chunk: np.ndarray,
+        ref_chunk: np.ndarray,
+        alt_chunk: np.ndarray,
+        sv_sites: Sequence[SvSite],
+        sv_post: np.ndarray,
+        sv_ref: np.ndarray,
+        sv_alt: np.ndarray,
+    ) -> None:
+        """Merge the SNP rows and attached SV rows inside one chromosome window."""
+        records = list(self._snp_records(s0, s1))
+        records.extend(
+            (s.chrom, s.pos, s.id, s.ref, f"<{s.svtype}>", sv_vcf_info(s)) for s in sv_sites
+        )
+        order = sorted(range(len(records)), key=lambda i: records[i][1])
+        self._write_records(
+            (records[i] for i in order),
+            np.concatenate((post_chunk, sv_post))[order],
+            np.concatenate((ref_chunk, sv_ref))[order],
+            np.concatenate((alt_chunk, sv_alt))[order],
+        )
+
+    def _write_records(
+        self,
+        records: Iterable[tuple[str, int, str, str, str, str]],
+        post_chunk: np.ndarray,
+        ref_chunk: np.ndarray,
+        alt_chunk: np.ndarray,
+    ) -> None:
         assert self._text_fh is not None
-        sc = s1 - s0
-        if sc == 0:
+        if not len(post_chunk):
             return
         dp_chunk = ref_chunk.astype(np.int64) + alt_chunk.astype(np.int64)
         geno, ds, mp, ns, tot_dp, ac, af, dr2, dp = compute_site_info(post_chunk, dp_chunk, self.ploidy)
@@ -138,24 +188,17 @@ class StreamingVcfWriter:
         gt_table = self.gt_table
         n_samp = len(self.sample_names)
         p_plus_1 = self.ploidy + 1
-        chrom_names = self.sites.chroms
-        chrom_idx = self.sites.chrom_idx
-        pos_arr = self.sites.pos
-        ids = self.sites.ids
-        refs = self.sites.ref
-        alts = self.sites.alt
         an = self.an
 
         buf: list[str] = []
-        for local_i in range(sc):
-            gi = s0 + local_i
-            chrom = chrom_names[int(chrom_idx[gi])]
-            pos1 = int(pos_arr[gi])
+        for local_i, (chrom, pos1, sid, ref, alt, extra_info) in enumerate(records):
             info = (
                 f"NS={int(ns[local_i])};DP={int(tot_dp[local_i])};AC={int(ac[local_i])};"
                 f"AN={an};AF={float(af[local_i]):.4f};DR2={float(dr2[local_i]):.4f}"
             )
-            prefix = f"{chrom}\t{pos1}\t{ids[gi]}\t{refs[gi]}\t{alts[gi]}\t.\tPASS\t{info}\tGT:DS:GP:MP:AD:DP"
+            if extra_info:
+                info += f";{extra_info}"
+            prefix = f"{chrom}\t{pos1}\t{sid}\t{ref}\t{alt}\t.\tPASS\t{info}\tGT:DS:GP:MP:AD:DP"
 
             cells: list[str] = []
             for j in range(n_samp):

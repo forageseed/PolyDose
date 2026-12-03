@@ -48,11 +48,31 @@ PolyDose 不需要系谱，不需要预先分型，也不需要逐位点拟合�
 
 ## 快速开始（命令行）
 
-编译免比对计数器 `kwin`（需要 Rust 工具链）并安装 `polydose`：
+编译免比对计数器 `kwin`（需要 Rust 工具链）并安装 `polydose`（可选使用 `environment.yml` 建环境；复现完整基准测试可用 `environment-bench.yml`）：
 
 ```bash
+# 可选 conda 环境：
+# conda env create -f environment.yml && conda activate polydose
+
 cargo build --release --manifest-path kwin/Cargo.toml
 pip install -e .
+```
+
+内置示例包含 100 个 SNP，默认使用片段分型。[示例数据](examples/tiny_tetraploid/README.md)
+
+```bash
+polydose run \
+  --ref examples/tiny_tetraploid/ref.fa \
+  --sites examples/tiny_tetraploid/sites.tsv \
+  --panel examples/tiny_tetraploid/panel.tsv \
+  --samplesheet examples/tiny_tetraploid/samples.tsv \
+  --work-dir work_tiny \
+  --out work_tiny/cohort.vcf.gz \
+  --ploidy 4 \
+  --em-mode fixed \
+  --threads 2 \
+  --jobs 1 \
+  --kwin-threads 2
 ```
 
 从双端 FASTQ 列表（`samples.tsv`，含 `sample`、`fq1`、`fq2`）直接完成群体联合基因分型与 VCF 输出：
@@ -92,3 +112,7 @@ polydose call --ref ref.fa --sites sites.tsv --samplesheet samples.tsv --cache-d
 ## 引用
 
 论文准备中。
+
+## 许可证
+
+MIT License，详见 [LICENSE](LICENSE)。

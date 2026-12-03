@@ -1,0 +1,5 @@
+sample	fq1	fq2
+sample_01	fastq/sample_01_R1.fq.gz	fastq/sample_01_R2.fq.gz
+sample_02	fastq/sample_02_R1.fq.gz	fastq/sample_02_R2.fq.gz
+sample_03	fastq/sample_03_R1.fq.gz	fastq/sample_03_R2.fq.gz
+sample_04	fastq/sample_04_R1.fq.gz	fastq/sample_04_R2.fq.gz

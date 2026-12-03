@@ -48,11 +48,31 @@ Other results:
 
 ## Quick start (CLI)
 
-Build `kwin` (requires Rust toolchain) and install the `polydose` Python package:
+Build `kwin` (requires Rust toolchain) and install the `polydose` Python package (optionally via `environment.yml`, or `environment-bench.yml` for full benchmark tools):
 
 ```bash
+# Optional conda setup:
+# conda env create -f environment.yml && conda activate polydose
+
 cargo build --release --manifest-path kwin/Cargo.toml
 pip install -e .
+```
+
+Try default fragment-based calling on the bundled 100-SNP example. [Example data](examples/tiny_tetraploid/README.md)
+
+```bash
+polydose run \
+  --ref examples/tiny_tetraploid/ref.fa \
+  --sites examples/tiny_tetraploid/sites.tsv \
+  --panel examples/tiny_tetraploid/panel.tsv \
+  --samplesheet examples/tiny_tetraploid/samples.tsv \
+  --work-dir work_tiny \
+  --out work_tiny/cohort.vcf.gz \
+  --ploidy 4 \
+  --em-mode fixed \
+  --threads 2 \
+  --jobs 1 \
+  --kwin-threads 2
 ```
 
 End-to-end joint calling from paired-end FASTQ (`samples.tsv` with `sample`, `fq1`, `fq2`):
@@ -92,3 +112,7 @@ VCF records emit cohort `INFO` (`NS`, `DP`, `AC`, `AN`, `AF`, `DR2`) and per-sam
 ## Citation
 
 Manuscript in preparation.
+
+## License
+
+MIT License. See [LICENSE](LICENSE).

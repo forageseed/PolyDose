@@ -6,10 +6,13 @@ import sys
 from pathlib import Path
 
 from . import __version__
+from ._inference import DEFAULT_BEAM_MASS, DEFAULT_BEAM_STATES, InferenceOptions
 from .cohort import SampleSpec, fit_cohort_panel, joint_call_cohort, parse_samplesheet, prepare_sample_caches
+from .emission import EmissionParams
 from .hmm import DEFAULT_LAM, DEFAULT_READ_ERR, DEFAULT_SEQ_ERR, DEFAULT_THETA, DEFAULT_UNIF
 from .kwin_runner import build_decoy_cache, read_contig_lengths
 from .panel import load_panel_matrix, load_sites, vcf_to_panel
+from .sv import load_sv_panel, load_sv_sites, scan_sv_sample
 
 
 def _resolve_samples_and_sites(args: argparse.Namespace, allow_sample_only: bool = False) -> tuple[list[SampleSpec], Path | None]:
@@ -62,7 +65,7 @@ def _add_kwin_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--force-count", action="store_true", help="Recompute existing cached counts")
 
 
-def _add_hmm_args(ap: argparse.ArgumentParser) -> None:
+def _add_hmm_args(ap: argparse.ArgumentParser, *, can_estimate_copy_mismatch: bool = False) -> None:
     ap.add_argument("--ploidy", type=int, default=4, help="Ploidy level P (default: 4)")
     ap.add_argument("--lam", type=float, default=DEFAULT_LAM, help=f"Recombination switch rate / bp (default: {DEFAULT_LAM})")
     ap.add_argument("--theta", type=float, default=DEFAULT_THETA, help=f"Panel copy mismatch rate (default: {DEFAULT_THETA})")
@@ -73,6 +76,68 @@ def _add_hmm_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--overlap", type=int, default=200, help="Flanking overlap SNPs per chunk edge (default: 200)")
     ap.add_argument("--batch-size", type=int, default=4, help="Samples per worker batch (default: 4)")
     ap.add_argument("--threads", type=int, default=4, help="Worker processes for EM and HMM calling (default: 4)")
+    ap.add_argument("--hmm-engine", choices=["auto", "python", "rust"], default="auto",
+                    help="Exact HMM backend (auto uses Rust when available)")
+    ap.add_argument("--max-panel-haps", type=int,
+                    help="Window haplotype limit (auto uses 16 when the full space exceeds 15000 states; 0 disables)")
+    ap.add_argument("--beam-max-states", type=int,
+                    help=f"Activate beam above this many states and cap live states (default cap: {DEFAULT_BEAM_STATES})")
+    ap.add_argument("--beam-mass", type=float, default=DEFAULT_BEAM_MASS,
+                    help=f"Forward mass target inside the candidate beam (default: {DEFAULT_BEAM_MASS})")
+    ap.add_argument("--emission", choices=["binomial", "betabinom"], default="binomial",
+                    help="Count emission model (default: binomial)")
+    ap.add_argument("--emission-rho", type=float, default=0.0,
+                    help="Beta-Binomial intraclass correlation (default: 0)")
+    ap.add_argument("--ref-bias", type=float, default=1.0,
+                    help="ALT odds multiplier (<1 favors REF; default: 1)")
+    ap.add_argument("--estimate-emission", action="store_true",
+                    help="Estimate count emission parameters from held-out cohort SNPs")
+    ap.add_argument("--max-depth-ratio", type=float,
+                    help="Cap effective depth at this multiple of each sample's covered-site median")
+    if can_estimate_copy_mismatch:
+        ap.add_argument("--estimate-copy-mismatch", action="store_true",
+                        help="Estimate panel copy mismatch from held-out SNP counts during calling")
+
+
+def _inference_options(args: argparse.Namespace) -> InferenceOptions:
+    return InferenceOptions(
+        engine=args.hmm_engine,
+        max_panel_haps=args.max_panel_haps,
+        beam_max_states=args.beam_max_states,
+        beam_mass=args.beam_mass,
+        emission=EmissionParams(args.emission, args.emission_rho, args.ref_bias),
+        estimate_emission=args.estimate_emission,
+        max_depth_ratio=args.max_depth_ratio,
+        estimate_copy_mismatch=getattr(args, "estimate_copy_mismatch", False),
+    )
+
+
+def _add_sv_args(ap: argparse.ArgumentParser, *, count_only: bool = False) -> None:
+    ap.add_argument("--sv-sites", help="SV breakpoint TSV with 30 bp L/R/A sequences")
+    if not count_only:
+        ap.add_argument("--sv-panel", help="SV carrier matrix keyed by variant ID and haplotype name")
+        ap.add_argument("--sv-em", choices=["none", "unknown", "all"], default="none",
+                        help="Fit SV carrier probabilities for no, missing, or all panel entries")
+        ap.add_argument("--sv-em-iters", type=int, default=20, help="Maximum SV carrier EM iterations")
+
+
+def _sv_counts(args: argparse.Namespace, samples: list[SampleSpec], cache_dir: Path, *, scan: bool):
+    if not args.sv_sites:
+        if getattr(args, "sv_panel", None) or getattr(args, "sv_em", "none") != "none":
+            raise SystemExit("--sv-panel and --sv-em require --sv-sites")
+        return (), ()
+    variants = load_sv_sites(args.sv_sites, args.ref)
+    paths = [
+        scan_sv_sample(
+            sample.sample, sample.fastqs if scan else [], variants, cache_dir,
+            kwin_bin=getattr(args, "kwin_bin", None),
+            kwin_threads=getattr(args, "kwin_threads", 1),
+            minq=getattr(args, "minq", 20),
+            force=getattr(args, "force_count", False),
+        )
+        for sample in samples
+    ]
+    return variants, paths
 
 
 def _maybe_build_decoy(args: argparse.Namespace, sites_path: Path, cache_dir: Path) -> Path | None:
@@ -169,10 +234,12 @@ def cmd_count(args: argparse.Namespace) -> None:
         keep_obs=not args.no_obs,
         force=args.force_count,
     )
+    _sv_counts(args, samples, cache_dir, scan=True)
     print(f"[count] cached {len(res)} sample(s) under {cache_dir}")
 
 
 def cmd_learn(args: argparse.Namespace) -> None:
+    options = _inference_options(args)
     sites = load_sites(args.sites)
     samples = parse_samplesheet(args.samplesheet, allow_sample_only=True)
     cache_dir = Path(args.cache_dir)
@@ -208,10 +275,12 @@ def cmd_learn(args: argparse.Namespace) -> None:
         nproc=args.threads,
         em_max_samples=args.em_max_samples,
         resume=args.resume,
+        inference_options=options,
     )
 
 
 def cmd_call(args: argparse.Namespace) -> None:
+    options = _inference_options(args)
     sites = load_sites(args.sites)
     samples, _ = _resolve_samples_and_sites(args, allow_sample_only=True)
     cache_dir = Path(args.cache_dir)
@@ -223,16 +292,20 @@ def cmd_call(args: argparse.Namespace) -> None:
         keep_obs=not args.site_only,
         allow_cached_without_obs=True,
     )
-    panel_mat = None
+    if args.site_only:
+        cache_map = {name: (counts, None) for name, (counts, _) in cache_map.items()}
+    panel_mat = panel_haps = None
     if args.panel:
-        panel_mat, _ = load_panel_matrix(args.panel, sites)
-    q_mat = None
+        panel_mat, panel_haps = load_panel_matrix(args.panel, sites)
+    q_mat = q_haps = None
     if args.q:
-        q_mat, _ = load_panel_matrix(args.q, sites)
+        q_mat, q_haps = load_panel_matrix(args.q, sites)
     if panel_mat is None and q_mat is None:
         raise SystemExit("Provide at least one of --panel or --q")
 
     contig_lengths = read_contig_lengths(args.ref) if args.ref else None
+    variants, sv_paths = _sv_counts(args, samples, cache_dir, scan=False)
+    carriers = _sv_carrier_matrix(args, variants, panel_haps, q_haps, freeze_panel=not args.no_freeze_panel)
     joint_call_cohort(
         sites=sites,
         sample_names=[s.sample for s in samples],
@@ -253,10 +326,25 @@ def cmd_call(args: argparse.Namespace) -> None:
         nproc=args.threads,
         contig_lengths=contig_lengths,
         work_dir=cache_dir,
+        inference_options=options,
+        sv_sites=variants,
+        sv_counts_paths=sv_paths,
+        sv_panel=carriers,
+        sv_em=args.sv_em,
+        sv_em_iters=args.sv_em_iters,
     )
 
 
+def _sv_carrier_matrix(args, variants, panel_haps, q_haps, *, freeze_panel):
+    if not variants:
+        return None
+    if freeze_panel and q_haps and panel_haps and q_haps[:len(panel_haps)] != panel_haps:
+        raise ValueError("The learned panel must start with reference panel haplotypes in the same order")
+    return load_sv_panel(args.sv_panel, variants, q_haps or panel_haps) if args.sv_panel else None
+
+
 def cmd_run(args: argparse.Namespace) -> None:
+    options = _inference_options(args)
     sites = load_sites(args.sites)
     samples, _ = _resolve_samples_and_sites(args)
     work_dir = Path(args.work_dir)
@@ -286,13 +374,15 @@ def cmd_run(args: argparse.Namespace) -> None:
         force=args.force_count,
     )
 
+    if args.no_obs:
+        cache_map = {name: (counts, None) for name, (counts, _) in cache_map.items()}
     panel_mat = hap_names = None
     if args.panel:
         panel_mat, hap_names = load_panel_matrix(args.panel, sites)
 
-    q_mat = None
+    q_mat = q_haps = None
     if args.q:
-        q_mat, _ = load_panel_matrix(args.q, sites)
+        q_mat, q_haps = load_panel_matrix(args.q, sites)
 
     em_mode = args.em_mode
     if em_mode == "auto":
@@ -308,7 +398,7 @@ def cmd_run(args: argparse.Namespace) -> None:
     freeze_panel = not args.no_freeze_panel
     if em_mode != "fixed":
         out_q = work_dir / "panel_learned.q.tsv"
-        q_mat, _ = fit_cohort_panel(
+        q_mat, q_haps = fit_cohort_panel(
             sites=sites,
             sample_names=[s.sample for s in samples],
             cache_map=cache_map,
@@ -330,6 +420,7 @@ def cmd_run(args: argparse.Namespace) -> None:
             nproc=args.threads,
             em_max_samples=args.em_max_samples,
             resume=args.resume_em,
+            inference_options=options,
         )
         if em_mode in ("relearn", "denovo"):
             freeze_panel = False
@@ -337,6 +428,8 @@ def cmd_run(args: argparse.Namespace) -> None:
         raise SystemExit("em-mode=fixed requires --panel or --q")
 
     contig_lengths = read_contig_lengths(args.ref) if args.ref else None
+    variants, sv_paths = _sv_counts(args, samples, cache_dir, scan=True)
+    carriers = _sv_carrier_matrix(args, variants, hap_names, q_haps, freeze_panel=freeze_panel)
     joint_call_cohort(
         sites=sites,
         sample_names=[s.sample for s in samples],
@@ -357,6 +450,12 @@ def cmd_run(args: argparse.Namespace) -> None:
         nproc=args.threads,
         contig_lengths=contig_lengths,
         work_dir=work_dir,
+        inference_options=options,
+        sv_sites=variants,
+        sv_counts_paths=sv_paths,
+        sv_panel=carriers,
+        sv_em=args.sv_em,
+        sv_em_iters=args.sv_em_iters,
     )
 
 
@@ -409,6 +508,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cnt.add_argument("--sample", help="Sample name for --fq")
     p_cnt.add_argument("--cache-dir", required=True, help="Output cache directory for .counts.npz / .obs.npz")
     _add_kwin_args(p_cnt)
+    _add_sv_args(p_cnt, count_only=True)
     p_cnt.set_defaults(func=cmd_count)
 
     # learn
@@ -440,9 +540,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_cal.add_argument("--panel", help="Phased reference panel TSV")
     p_cal.add_argument("--q", help="Learned panel probability matrix (q.tsv)")
     p_cal.add_argument("--no-freeze-panel", action="store_true", help="Use q directly without pinning known 0/1 panel alleles")
-    p_cal.add_argument("--site-only", action="store_true", help="Use site-level binomial emission even if .obs.npz exists")
+    p_cal.add_argument("--site-only", action="store_true", help="Use count emissions even if .obs.npz exists")
     p_cal.add_argument("--out", required=True, help="Output VCF path (.vcf or .vcf.gz)")
-    _add_hmm_args(p_cal)
+    _add_hmm_args(p_cal, can_estimate_copy_mismatch=True)
+    _add_sv_args(p_cal)
     p_cal.set_defaults(func=cmd_call)
 
     # run (end-to-end)
@@ -471,7 +572,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--resume-em", action="store_true", help="Resume EM from <work-dir>/panel_learned.q.tsv")
     p_run.add_argument("--no-freeze-panel", action="store_true", help="Do not pin original 0/1 panel entries when calling")
     _add_kwin_args(p_run)
-    _add_hmm_args(p_run)
+    _add_hmm_args(p_run, can_estimate_copy_mismatch=True)
+    _add_sv_args(p_run)
     p_run.set_defaults(func=cmd_run)
 
     return ap

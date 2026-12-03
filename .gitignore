@@ -1,4 +1,5 @@
 .agent-work/
+.worktrees/
 .venv/
 venv/
 __pycache__/
@@ -8,3 +9,4 @@ build/
 dist/
 .pytest_cache/
 kwin/target/
+rust_hmm/target/

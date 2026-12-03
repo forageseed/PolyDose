@@ -17,6 +17,8 @@ use std::io::{self, BufRead, BufWriter, Read, Write};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex};
 
+mod sv;
+
 const POS_MASK: u64 = (1u64 << 62) - 1;
 const MULTI_POS: u64 = (1u64 << 62) - 1;
 const FLAG_IS_REF: u64 = 1u64 << 62;
@@ -173,6 +175,13 @@ fn is_alt_entry(val: &str) -> bool {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|arg| arg == "sv") {
+        if let Err(error) = sv::run(&args[2..]) {
+            eprintln!("kwin sv: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let help = args.get(1).map_or(false, |s| s == "-h" || s == "--help");
     if help || args.len() < 3 {
         eprintln!("usage: kwin <ref.fa> <sites.tsv> [k=25] [flank=150] [max_mm=4] [min_hits=2] [minq=20] [threads=8] < reads.fq");

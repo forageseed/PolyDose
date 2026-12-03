@@ -1,0 +1,19 @@
+# Core PolyDose runtime and development environment.
+# Usage:
+#   conda env create -f environment.yml
+#   conda activate polydose
+#   cargo build --release --manifest-path kwin/Cargo.toml
+#   pip install -e ".[dev]"
+name: polydose
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python>=3.10,<3.14
+  - numpy>=1.24
+  - scipy>=1.10
+  - rust>=1.70
+  - samtools
+  - bcftools
+  - pip
+  - pytest>=7.0
