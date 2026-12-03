@@ -201,23 +201,157 @@ def format_duration(seconds: float) -> str:
     return f"{h}h{m:02d}m{sec:02d}s"
 
 
-def format_rss() -> str:
-    """Format current and peak RSS telemetry when available."""
+def format_rss(*, show_peak: bool = False) -> str:
+    """Format current and optional peak RSS telemetry when available."""
     cur = current_rss_mib()
-    peak = peak_rss_mib()
-    parts: list[str] = []
+    peak = peak_rss_mib() if show_peak else None
+    if cur is not None and peak is not None:
+        return f"RAM {cur:.1f} MiB (peak {peak:.1f} MiB)"
     if cur is not None:
-        parts.append(f"rss={cur:.1f}MiB")
+        return f"RAM {cur:.1f} MiB"
     if peak is not None:
-        parts.append(f"peak={peak:.1f}MiB")
-    return " ".join(parts)
+        return f"peak RAM {peak:.1f} MiB"
+    return ""
+
+
+def _kv(label: str, value: Any) -> str:
+    return f"  {label:<22}: {value}"
+
+
+def format_summary_txt(payload: dict[str, Any]) -> str:
+    """Render a clean, fixed-width human-readable plain-text run summary."""
+    rule = "=" * 70
+    lines: list[str] = [rule, "PolyDose Run Summary", rule]
+
+    if payload.get("version") is not None:
+        lines.append(_kv("PolyDose Version", payload["version"]))
+    if payload.get("command") is not None:
+        lines.append(_kv("Command", payload["command"]))
+    if payload.get("mode") is not None:
+        lines.append(_kv("EM Mode", payload["mode"]))
+    if payload.get("started_at") is not None:
+        lines.append(_kv("Started", payload["started_at"]))
+    if payload.get("finished_at") is not None:
+        lines.append(_kv("Finished", payload["finished_at"]))
+    if payload.get("output") is not None:
+        lines.append(_kv("Output", payload["output"]))
+    if payload.get("cache_dir") is not None:
+        lines.append(_kv("Cache Directory", payload["cache_dir"]))
+
+    cohort_lines: list[str] = []
+    if payload.get("samples") is not None:
+        samp_val = str(payload["samples"])
+        if payload.get("fragment_samples") is not None:
+            samp_val += f" ({payload['fragment_samples']} with fragment phase)"
+        elif payload.get("em_samples") is not None:
+            samp_val += f" ({payload['em_samples']} used for EM)"
+        cohort_lines.append(_kv("Samples", samp_val))
+    if payload.get("sites") is not None:
+        chroms = payload.get("chroms")
+        site_val = f"{int(payload['sites']):,}"
+        if chroms is not None:
+            unit = "chrom" if int(chroms) == 1 else "chroms"
+            site_val += f" ({chroms} {unit})"
+        cohort_lines.append(_kv("SNP Sites", site_val))
+    if payload.get("sv_sites"):
+        cohort_lines.append(_kv("SV Sites", f"{int(payload['sv_sites']):,}"))
+    if payload.get("ploidy") is not None:
+        cohort_lines.append(_kv("Ploidy", f"{payload['ploidy']}x"))
+    if payload.get("K") is not None:
+        haps = payload.get("window_haps")
+        states = payload.get("window_states")
+        panel_val = f"K={payload['K']}"
+        if haps is not None and states is not None:
+            panel_val += f" (window_haps={haps}, window_states={int(states):,})"
+        cohort_lines.append(_kv("Panel", panel_val))
+    if payload.get("backend") is not None:
+        cohort_lines.append(_kv("HMM Backend", payload["backend"]))
+    if payload.get("iters") is not None:
+        cohort_lines.append(_kv("EM Iterations", payload["iters"]))
+    if cohort_lines:
+        lines.extend(["", "[Cohort & Panel]", *cohort_lines])
+
+    params = payload.get("params")
+    if isinstance(params, dict) and params:
+        param_lines: list[str] = []
+        if "threads" in params and "batch_size" in params:
+            param_lines.append(_kv("Threads / Batch", f"{params['threads']} threads, batch_size={params['batch_size']}"))
+        if "chunk_size" in params and "overlap" in params:
+            param_lines.append(_kv("Chunk / Overlap", f"{int(params['chunk_size']):,} SNPs / {params['overlap']} SNPs"))
+        if "lam" in params:
+            param_lines.append(_kv("Switch Rate (lam)", params["lam"]))
+        if "theta" in params:
+            param_lines.append(_kv("Copy Mismatch (theta)", params["theta"]))
+        if "read_err" in params or "seq_err" in params or "unif" in params:
+            err_parts = [f"{k}={params[k]}" for k in ("read_err", "seq_err", "unif") if k in params]
+            param_lines.append(_kv("Error Rates", ", ".join(err_parts)))
+        if "emission" in params:
+            em_val = str(params["emission"])
+            if "emission_rho" in params and "ref_bias" in params:
+                em_val += f" (rho={params['emission_rho']}, ref_bias={params['ref_bias']})"
+            param_lines.append(_kv("Count Emission", em_val))
+        if "max_depth_ratio" in params:
+            mdr = params["max_depth_ratio"]
+            param_lines.append(_kv("Max Depth Ratio", "disabled" if mdr is None else mdr))
+        if param_lines:
+            lines.extend(["", "[Parameters]", *param_lines])
+
+    qc = payload.get("qc")
+    if isinstance(qc, dict) and qc:
+        qc_lines: list[str] = []
+        if "mean_depth" in qc:
+            qc_lines.append(_kv("Mean Site Depth", f"{qc['mean_depth']}x"))
+        if "covered_pct" in qc:
+            qc_lines.append(_kv("Covered Cells (>=1x)", f"{qc['covered_pct']}%"))
+        if "free_share" in qc:
+            qc_lines.append(_kv("Free Panel Entries", f"{100.0 * float(qc['free_share']):.1f}%"))
+        if "final_mean_dq" in qc:
+            qc_lines.append(_kv("Final EM Mean |dq|", qc["final_mean_dq"]))
+        if "final_sharp_share" in qc:
+            qc_lines.append(_kv("Final Sharp Share", f"{100.0 * float(qc['final_sharp_share']):.1f}%"))
+        if qc_lines:
+            lines.extend(["", "[Data Quality]", *qc_lines])
+
+    timings = payload.get("timings_s")
+    peak_rss = payload.get("peak_rss_mib")
+    if (isinstance(timings, dict) and timings) or peak_rss is not None:
+        rt_lines: list[str] = []
+        if isinstance(timings, dict):
+            label_map = {
+                "prep": "Prep Time",
+                "load": "Load Time",
+                "fit": "Emission Fit Time",
+                "em": "EM Time",
+                "hmm": "HMM Time",
+                "sv": "SV Time",
+                "write": "VCF Write Time",
+                "total": "Total Wall Time",
+            }
+            for key, sec in timings.items():
+                lbl = label_map.get(key, f"{key.title()} Time")
+                rt_lines.append(_kv(lbl, f"{format_duration(float(sec))} ({float(sec):.3f}s)"))
+        if peak_rss is not None:
+            rt_lines.append(_kv("Peak Memory (RSS)", f"{float(peak_rss):.2f} MiB"))
+        lines.extend(["", "[Runtime & Memory]", *rt_lines])
+
+    lines.append(rule)
+    return "\n".join(lines) + "\n"
+
+
+def _write_text_atomic(path: str | Path, text: str) -> Path:
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(f"{out.name}.tmp.{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, out)
+    return out
 
 
 def write_summary_json(path: str | Path, payload: dict[str, Any]) -> Path:
     """Atomically write a structured JSON run summary."""
-    out = Path(path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_name(f"{out.name}.tmp.{os.getpid()}")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=False) + "\n", encoding="utf-8")
-    os.replace(tmp, out)
-    return out
+    return _write_text_atomic(path, json.dumps(payload, indent=2, sort_keys=False) + "\n")
+
+
+def write_summary_txt(path: str | Path, payload: dict[str, Any]) -> Path:
+    """Atomically write a human-readable plain-text run summary."""
+    return _write_text_atomic(path, format_summary_txt(payload))

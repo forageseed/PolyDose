@@ -1,4 +1,4 @@
-"""Tests for structured timestamped logging, CLI log flags, and summary JSON output."""
+"""Tests for structured timestamped logging, CLI log flags, and summary TXT/JSON output."""
 from __future__ import annotations
 
 import json
@@ -77,11 +77,12 @@ def _make_tiny_cohort(tmp_path: Path, n_sites: int = 80, n_samples: int = 3) -> 
     }
 
 
-def test_direct_library_call_emits_timestamped_logs_and_summary(tmp_path: Path, capsys) -> None:
+def test_direct_library_call_emits_timestamped_logs_and_summaries(tmp_path: Path, capsys) -> None:
     configure_logging(level="INFO")
     data = _make_tiny_cohort(tmp_path, n_sites=80, n_samples=2)
     out_vcf = tmp_path / "direct.vcf"
-    summary_path = tmp_path / "summary" / "direct_summary.json"
+    summary_json_path = tmp_path / "summary" / "direct_summary.json"
+    summary_txt_path = tmp_path / "summary" / "direct_summary.txt"
 
     joint_call_cohort(
         sites=data["sites"],
@@ -94,18 +95,19 @@ def test_direct_library_call_emits_timestamped_logs_and_summary(tmp_path: Path, 
         overlap=10,
         nproc=1,
         batch_size=2,
-        summary_json=summary_path,
+        summary_json=summary_json_path,
+        summary_txt=summary_txt_path,
     )
 
     out = capsys.readouterr().out
     assert _TS_INFO_RE.search(out)
-    assert "[call] chr1 chunk 1/2" in out
-    assert "[call] chr1 chunk 2/2" in out
-    assert "rate=" in out and "eta=" in out
-    assert "prep=" in out and "hmm=" in out and "sv=" in out and "write=" in out
-    assert "mean_depth=" in out and "cov=" in out
+    assert "[call] chr1  chunk 1/2" in out
+    assert "[call] chr1  chunk 2/2" in out
+    assert "sites/s" in out and "ETA " in out
+    assert "prep " in out and "hmm " in out and "sv " in out and "write " in out
+    assert "mean depth " in out and "covered " in out
 
-    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    summary = json.loads(summary_json_path.read_text(encoding="utf-8"))
     assert summary["command"] == "call"
     assert summary["samples"] == 2
     assert summary["sites"] == 80
@@ -113,12 +115,21 @@ def test_direct_library_call_emits_timestamped_logs_and_summary(tmp_path: Path, 
     assert set(summary["qc"]) == {"mean_depth", "covered_pct"}
     assert summary["backend"] in {"rust", "python"}
 
+    txt_report = summary_txt_path.read_text(encoding="utf-8")
+    assert "PolyDose Run Summary" in txt_report
+    assert "[Cohort & Panel]" in txt_report
+    assert "[Parameters]" in txt_report
+    assert "[Data Quality]" in txt_report
+    assert "[Runtime & Memory]" in txt_report
+    assert "{" not in txt_report
 
-def test_cli_log_file_before_and_after_subcommand(tmp_path: Path, capsys) -> None:
+
+def test_cli_log_txt_and_summary_txt_before_and_after_subcommand(tmp_path: Path, capsys) -> None:
     data = _make_tiny_cohort(tmp_path, n_sites=40, n_samples=2)
-    log_before = tmp_path / "logs" / "before.log"
+    log_before = tmp_path / "logs" / "before_log.txt"
     out_before = tmp_path / "before.vcf"
-    summary_before = tmp_path / "before.summary.json"
+    summary_json_before = tmp_path / "before.summary.json"
+    summary_txt_before = tmp_path / "before_summary.txt"
 
     cli_main([
         "--log-file", str(log_before),
@@ -131,17 +142,22 @@ def test_cli_log_file_before_and_after_subcommand(tmp_path: Path, capsys) -> Non
         "--chunk-size", "20",
         "--overlap", "5",
         "--threads", "1",
-        "--summary-json", str(summary_before),
+        "--summary-json", str(summary_json_before),
+        "--summary-txt", str(summary_txt_before),
     ])
     stdout_before = capsys.readouterr().out
     assert _TS_INFO_RE.search(stdout_before)
-    assert "[polydose] version=" in stdout_before
+    assert "[polydose] PolyDose " in stdout_before
     log_text_before = log_before.read_text(encoding="utf-8")
     assert _TS_INFO_RE.search(log_text_before)
     assert "[call] finished " in log_text_before
-    assert json.loads(summary_before.read_text(encoding="utf-8"))["sites"] == 40
+    assert json.loads(summary_json_before.read_text(encoding="utf-8"))["sites"] == 40
+    txt_before = summary_txt_before.read_text(encoding="utf-8")
+    assert "PolyDose Run Summary" in txt_before
+    assert "SNP Sites" in txt_before and "40 (1 chrom)" in txt_before
+    assert "{" not in txt_before
 
-    log_after = tmp_path / "logs" / "after.log"
+    log_after = tmp_path / "logs" / "after_log.txt"
     out_after = tmp_path / "after.vcf"
     cli_main([
         "call",
@@ -158,7 +174,7 @@ def test_cli_log_file_before_and_after_subcommand(tmp_path: Path, capsys) -> Non
     capsys.readouterr()
     log_text_after = log_after.read_text(encoding="utf-8")
     assert _TS_INFO_RE.search(log_text_after)
-    assert "[call] chr1 chunk 2/2" in log_text_after
+    assert "[call] chr1  chunk 2/2" in log_text_after
 
 
 def test_cli_quiet_and_verbose_levels(tmp_path: Path, capsys) -> None:
@@ -177,7 +193,7 @@ def test_cli_quiet_and_verbose_levels(tmp_path: Path, capsys) -> None:
     quiet_out = capsys.readouterr().out
     assert "[INFO]" not in quiet_out
 
-    log_dbg = tmp_path / "debug.log"
+    log_dbg = tmp_path / "debug_log.txt"
     configure_logging(verbose=True, log_file=log_dbg)
     dbg_logger = get_logger("polydose.test")
     dbg_logger.debug("verbose probe message")

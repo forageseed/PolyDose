@@ -458,15 +458,15 @@ def scan_sample_fastq(
     tag = "cached(hit)" if stats["cached"] else "counted"
     rss_str = format_rss()
     logger.info(
-        "[count] %s sample=%s sites=%d mean_depth=%.2f cov=%.1f%% obs=%d elapsed=%s%s",
+        "[count] %s %s | sites=%s | mean depth %.2fx | covered %.1f%% | obs=%s | %s%s",
         tag,
         sample,
-        stats["sites"],
+        f"{int(stats['sites']):,}",
         stats["mean_depth"],
         stats["cov_pct"],
-        stats["obs"],
+        f"{int(stats['obs']):,}",
         format_duration(float(stats["elapsed"])),
-        f" {rss_str}" if rss_str else "",
+        f" | {rss_str}" if rss_str else "",
     )
     return c_npz, o_npz
 
@@ -651,17 +651,17 @@ def scan_cohort_fastq(
             tag = "cached(hit)" if stats["cached"] else "counted"
             rss_str = format_rss()
             logger.info(
-                "[count] [%d/%d] %s sample=%s sites=%d mean_depth=%.2f cov=%.1f%% obs=%d sample_time=%s eta=%s%s",
+                "[count] [%d/%d] %s %s | sites=%s | mean depth %.2fx | covered %.1f%% | obs=%s | %s | ETA %s%s",
                 done_n,
                 total,
                 tag,
                 name,
-                stats["sites"],
+                f"{int(stats['sites']):,}",
                 stats["mean_depth"],
                 stats["cov_pct"],
-                stats["obs"],
+                f"{int(stats['obs']):,}",
                 format_duration(float(stats["elapsed"])),
                 format_duration(eta),
-                f" {rss_str}" if rss_str else "",
+                f" | {rss_str}" if rss_str else "",
             )
     return results

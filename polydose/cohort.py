@@ -29,7 +29,7 @@ from .hmm import (
     prepare_panel_arrays,
 )
 from .kwin_runner import import_counts_file, sample_cache_paths, scan_cohort_fastq
-from .log import format_duration, format_rss, get_logger, peak_rss_mib, write_summary_json
+from .log import format_duration, format_rss, get_logger, peak_rss_mib, write_summary_json, write_summary_txt
 from .panel import Sites, load_panel_matrix, save_q_matrix
 from .sv import SvSite, fit_sv_carriers, infer_sv_dosage, load_sv_counts
 from .vcf_out import StreamingVcfWriter
@@ -580,6 +580,7 @@ def fit_cohort_panel(
     seed: int = 3,
     inference_options: InferenceOptions | None = None,
     summary_json: str | Path | None = None,
+    summary_txt: str | Path | None = None,
 ) -> tuple[np.ndarray, list[str]]:
     """Learn or refine haplotype allele-probability matrix `q` via chunked cohort EM."""
     t_start = time.perf_counter()
@@ -655,27 +656,29 @@ def fit_cohort_panel(
     local_haps = inference.options.panel_haps(k, ploidy)
     backend = inference.options.backend(local_haps, ploidy)
     em_params = inference.options.emission
-    rss_str = format_rss()
+    rss_str = format_rss(show_peak=True)
     logger.info(
-        "[em] mode=%s em_samples=%d/%d sites=%d mean_depth=%.2f K=%d window_haps=%d "
-        "window_states=%d backend=%s threads=%d batch_size=%d free_share=%.3f emission=%s(rho=%.4f,ref_bias=%.4f)%s%s",
+        "[em] Panel EM: mode=%s | samples=%d/%d | sites=%s | mean depth %.2fx | K=%d (window_haps=%d, window_states=%s) | backend=%s",
         mode,
         len(em_samples),
         len(sample_names),
-        s_total,
+        f"{s_total:,}",
         mean_dp,
         k,
         local_haps,
-        num_states(local_haps, ploidy),
+        f"{num_states(local_haps, ploidy):,}",
         backend,
+    )
+    logger.info(
+        "[em] Params: threads=%d, batch_size=%d | free_share=%.3f | emission=%s (rho=%.4f, ref_bias=%.4f)%s%s",
         nproc,
         batch_size,
         float(free.mean()),
         em_params.model,
         em_params.rho,
         em_params.ref_bias,
-        f" max_depth_ratio={ratio:g}" if ratio is not None else "",
-        f" {rss_str}" if rss_str else "",
+        f" | max_depth_ratio={ratio:g}" if ratio is not None else "",
+        f" | {rss_str}" if rss_str else "",
     )
 
     chrom_chunks: list[tuple[int, int, int, int, np.ndarray]] = []
@@ -735,7 +738,7 @@ def fit_cohort_panel(
             eta_s = it_dt * (iters - it) if it < iters else 0.0
             rss_str = format_rss()
             logger.info(
-                "[em] iter=%d/%d mean|dq|=%.4f sharp_share=%.3f iter_time=%s elapsed=%s eta=%s%s",
+                "[em] iter %d/%d | mean|dq|=%.4f | sharp_share=%.3f | iter=%s | elapsed=%s | ETA %s%s",
                 it,
                 iters,
                 dq,
@@ -743,7 +746,7 @@ def fit_cohort_panel(
                 format_duration(it_dt),
                 format_duration(time.perf_counter() - t_start),
                 format_duration(eta_s),
-                f" {rss_str}" if rss_str else "",
+                f" | {rss_str}" if rss_str else "",
             )
 
     if nproc <= 1:
@@ -755,52 +758,54 @@ def fit_cohort_panel(
 
     em_s = time.perf_counter() - t_em0
     total_s = time.perf_counter() - t_start
-    rss_str = format_rss()
+    rss_str = format_rss(show_peak=True)
     logger.info(
-        "[em] finished %s in %s (load=%.1fs fit=%.1fs em=%.1fs)%s",
+        "[em] finished %s in %s | load %.1fs, fit %.1fs, em %.1fs%s",
         q_path,
         format_duration(total_s),
         load_s,
         fit_s,
         em_s,
-        f" {rss_str}" if rss_str else "",
+        f" | {rss_str}" if rss_str else "",
     )
-    if summary_json is not None:
+    if summary_json is not None or summary_txt is not None:
         pk = peak_rss_mib()
-        write_summary_json(
-            summary_json,
-            {
-                "version": __version__,
-                "command": "learn",
-                "started_at": started_at,
-                "finished_at": datetime.now().isoformat(timespec="seconds"),
-                "mode": mode,
-                "samples": len(sample_names),
-                "em_samples": len(em_samples),
-                "sites": s_total,
-                "chroms": len(sites.chroms),
-                "ploidy": ploidy,
-                "K": k,
-                "window_haps": local_haps,
-                "window_states": num_states(local_haps, ploidy),
-                "backend": backend,
-                "iters": iters,
-                "qc": {
-                    "mean_depth": round(mean_dp, 4),
-                    "free_share": round(float(free.mean()), 4),
-                    "final_mean_dq": round(last_dq, 6),
-                    "final_sharp_share": round(last_sharp, 4),
-                },
-                "timings_s": {
-                    "load": round(load_s, 3),
-                    "fit": round(fit_s, 3),
-                    "em": round(em_s, 3),
-                    "total": round(total_s, 3),
-                },
-                "peak_rss_mib": None if pk is None else round(pk, 2),
-                "output": str(q_path),
+        em_payload = {
+            "version": __version__,
+            "command": "learn",
+            "started_at": started_at,
+            "finished_at": datetime.now().isoformat(timespec="seconds"),
+            "mode": mode,
+            "samples": len(sample_names),
+            "em_samples": len(em_samples),
+            "sites": s_total,
+            "chroms": len(sites.chroms),
+            "ploidy": ploidy,
+            "K": k,
+            "window_haps": local_haps,
+            "window_states": num_states(local_haps, ploidy),
+            "backend": backend,
+            "iters": iters,
+            "qc": {
+                "mean_depth": round(mean_dp, 4),
+                "free_share": round(float(free.mean()), 4),
+                "final_mean_dq": round(last_dq, 6),
+                "final_sharp_share": round(last_sharp, 4),
             },
-        )
+            "timings_s": {
+                "load": round(load_s, 3),
+                "fit": round(fit_s, 3),
+                "em": round(em_s, 3),
+                "total": round(total_s, 3),
+            },
+            "peak_rss_mib": None if pk is None else round(pk, 2),
+            "output": str(q_path),
+        }
+        if summary_json is not None:
+            write_summary_json(summary_json, em_payload)
+        if summary_txt is not None:
+            write_summary_txt(summary_txt, em_payload)
+            logger.info("[em] summary report -> %s", summary_txt)
 
     return q, hap_names
 
@@ -901,6 +906,7 @@ def joint_call_cohort(
     sv_em: str = "none",
     sv_em_iters: int = 20,
     summary_json: str | Path | None = None,
+    summary_txt: str | Path | None = None,
 ) -> Path:
     """Stream chromosome-by-chromosome, chunk-by-chunk joint calling into a multi-sample VCF."""
     t_start = time.perf_counter()
@@ -961,32 +967,36 @@ def joint_call_cohort(
     prep_s = time.perf_counter() - t_start
 
     em_p = inference.options.emission
-    rss_str = format_rss()
+    rss_str = format_rss(show_peak=True)
     sv_header = (
-        f" sv_sites={len(sv_sites)} sv_em={sv_em} sv_anchor_backend={backend} sv_anchor_limit={target_anchors}"
+        f" | sv_sites={len(sv_sites)}, sv_em={sv_em}, sv_anchor_backend={backend}, sv_anchor_limit={target_anchors}"
         if sv_sites else ""
     )
     depth_guard_str = (
-        f" max_depth_ratio={inference.options.max_depth_ratio:g}"
+        f", max_depth_ratio={inference.options.max_depth_ratio:g}"
         if inference.options.max_depth_ratio is not None else ""
     )
+    chrom_label = "chrom" if len(sites.chroms) == 1 else "chroms"
     logger.info(
-        "[call] samples=%d sites=%d chroms=%d ploidy=%d K=%d window_haps=%d window_states=%d "
-        "backend=%s chunk_size=%d overlap=%d fragment_samples=%d%s "
-        "threads=%d batch_size=%d lam=%g theta=%.4f read_err=%g seq_err=%g "
-        "emission=%s(rho=%.4f,ref_bias=%.4f)%s%s",
+        "[call] Cohort: samples=%d, sites=%s (%d %s), ploidy=%dx, K=%d (window_haps=%d, window_states=%s) | "
+        "backend=%s | chunk_size=%d, overlap=%d | fragment_samples=%d%s",
         n_samples,
-        len(sites),
+        f"{len(sites):,}",
         len(sites.chroms),
+        chrom_label,
         ploidy,
         k,
         local_haps,
-        window_states,
+        f"{window_states:,}",
         backend,
         eff_chunk,
         overlap,
         fragment_samples,
         sv_header,
+    )
+    logger.info(
+        "[call] Params: threads=%d, batch_size=%d | lam=%g, theta=%.4f, read_err=%g, seq_err=%g | "
+        "emission=%s (rho=%.4f, ref_bias=%.4f%s)%s",
         nproc,
         batch_size,
         lam,
@@ -997,7 +1007,7 @@ def joint_call_cohort(
         em_p.rho,
         em_p.ref_bias,
         depth_guard_str,
-        f" {rss_str}" if rss_str else "",
+        f" | {rss_str}" if rss_str else "",
     )
 
     sample_idx_batches = [
@@ -1118,25 +1128,25 @@ def joint_call_cohort(
                         pct = 100.0 * done_sites / max(1, total_sites)
                         ch_rss = format_rss()
                         logger.info(
-                            "[call] %s chunk %d/%d (%d/%d, %.1f%%) chunk=%s rate=%.0f sites/s eta=%s%s",
+                            "[call] %s  chunk %d/%d  %s / %s (%5.1f%%) | %s | %s sites/s | ETA %s%s",
                             cname,
                             ch_i + 1,
                             n_chunks,
-                            done_sites,
-                            total_sites,
+                            f"{done_sites:,}",
+                            f"{total_sites:,}",
                             pct,
                             format_duration(ch_dt),
-                            rate,
+                            f"{rate:,.0f}",
                             format_duration(eta_s),
-                            f" {ch_rss}" if ch_rss else "",
+                            f" | {ch_rss}" if ch_rss else "",
                         )
                     logger.info(
-                        "[call] wrote %s (%d sites) chunks=%d%s elapsed=%.1fs",
+                        "[call] wrote %s (%s sites, chunks=%d%s) in %s",
                         cname,
-                        cs1 - cs0,
+                        f"{cs1 - cs0:,}",
                         n_chunks,
-                        f" peak_sv_anchors_per_chunk={peak_anchors}" if sv_sites else "",
-                        time.perf_counter() - t_start,
+                        f", peak_sv_anchors_per_chunk={peak_anchors}" if sv_sites else "",
+                        format_duration(time.perf_counter() - t_start),
                     )
                 t_close = time.perf_counter()
             write_s += time.perf_counter() - t_close
@@ -1155,67 +1165,69 @@ def joint_call_cohort(
     total_cells = max(1, total_sites * max(1, n_samples))
     mean_dp = depth_sum / total_cells
     cov_pct = 100.0 * covered_cells / total_cells
-    fin_rss = format_rss()
+    fin_rss = format_rss(show_peak=True)
     logger.info(
-        "[call] finished %s in %.1fs (prep=%.1fs hmm=%.1fs sv=%.1fs write=%.1fs) "
-        "mean_depth=%.2f cov=%.1f%%%s",
+        "[call] finished %s in %s | prep %.1fs, hmm %.1fs, sv %.1fs, write %.1fs | "
+        "mean depth %.2fx, covered %.1f%%%s",
         out_path,
-        total_s,
+        format_duration(total_s),
         prep_s,
         hmm_s,
         sv_s,
         write_s,
         mean_dp,
         cov_pct,
-        f" {fin_rss}" if fin_rss else "",
+        f" | {fin_rss}" if fin_rss else "",
     )
-    if summary_json is not None:
+    if summary_json is not None or summary_txt is not None:
         pk = peak_rss_mib()
-        write_summary_json(
-            summary_json,
-            {
-                "version": __version__,
-                "command": "call",
-                "started_at": started_at,
-                "finished_at": datetime.now().isoformat(timespec="seconds"),
-                "samples": n_samples,
-                "sites": total_sites,
-                "chroms": len(sites.chroms),
-                "ploidy": ploidy,
-                "K": k,
-                "window_haps": local_haps,
-                "window_states": window_states,
-                "backend": backend,
-                "fragment_samples": fragment_samples,
-                "sv_sites": len(sv_sites),
-                "params": {
-                    "chunk_size": eff_chunk,
-                    "overlap": overlap,
-                    "threads": nproc,
-                    "batch_size": batch_size,
-                    "lam": lam,
-                    "theta": effective_theta,
-                    "read_err": read_err,
-                    "seq_err": seq_err,
-                    "unif": unif,
-                    "emission": em_p.model,
-                    "emission_rho": round(float(em_p.rho), 6),
-                    "ref_bias": round(float(em_p.ref_bias), 6),
-                    "max_depth_ratio": inference.options.max_depth_ratio,
-                },
-                "qc": {
-                    "mean_depth": round(mean_dp, 4),
-                    "covered_pct": round(cov_pct, 2),
-                },
-                "timings_s": {
-                    "prep": round(prep_s, 3),
-                    "hmm": round(hmm_s, 3),
-                    "sv": round(sv_s, 3),
-                    "write": round(write_s, 3),
-                    "total": round(total_s, 3),
-                },
-                "peak_rss_mib": None if pk is None else round(pk, 2),
-                "output": str(out_path),
+        call_payload = {
+            "version": __version__,
+            "command": "call",
+            "started_at": started_at,
+            "finished_at": datetime.now().isoformat(timespec="seconds"),
+            "samples": n_samples,
+            "sites": total_sites,
+            "chroms": len(sites.chroms),
+            "ploidy": ploidy,
+            "K": k,
+            "window_haps": local_haps,
+            "window_states": window_states,
+            "backend": backend,
+            "fragment_samples": fragment_samples,
+            "sv_sites": len(sv_sites),
+            "params": {
+                "chunk_size": eff_chunk,
+                "overlap": overlap,
+                "threads": nproc,
+                "batch_size": batch_size,
+                "lam": lam,
+                "theta": effective_theta,
+                "read_err": read_err,
+                "seq_err": seq_err,
+                "unif": unif,
+                "emission": em_p.model,
+                "emission_rho": round(float(em_p.rho), 6),
+                "ref_bias": round(float(em_p.ref_bias), 6),
+                "max_depth_ratio": inference.options.max_depth_ratio,
             },
-        )
+            "qc": {
+                "mean_depth": round(mean_dp, 4),
+                "covered_pct": round(cov_pct, 2),
+            },
+            "timings_s": {
+                "prep": round(prep_s, 3),
+                "hmm": round(hmm_s, 3),
+                "sv": round(sv_s, 3),
+                "write": round(write_s, 3),
+                "total": round(total_s, 3),
+            },
+            "peak_rss_mib": None if pk is None else round(pk, 2),
+            "output": str(out_path),
+        }
+        if summary_json is not None:
+            write_summary_json(summary_json, call_payload)
+        if summary_txt is not None:
+            write_summary_txt(summary_txt, call_payload)
+            logger.info("[call] summary report -> %s", summary_txt)
     return out_path

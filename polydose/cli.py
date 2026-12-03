@@ -16,7 +16,16 @@ from .cohort import SampleSpec, fit_cohort_panel, joint_call_cohort, parse_sampl
 from .emission import EmissionParams
 from .hmm import DEFAULT_LAM, DEFAULT_READ_ERR, DEFAULT_SEQ_ERR, DEFAULT_THETA, DEFAULT_UNIF
 from .kwin_runner import build_decoy_cache, read_contig_lengths
-from .log import configure_logging, flush_logs, format_duration, format_rss, get_logger, peak_rss_mib, write_summary_json
+from .log import (
+    configure_logging,
+    flush_logs,
+    format_duration,
+    format_rss,
+    get_logger,
+    peak_rss_mib,
+    write_summary_json,
+    write_summary_txt,
+)
 from .panel import load_panel_matrix, load_sites, vcf_to_panel
 from .sv import load_sv_panel, load_sv_sites, scan_sv_sample
 
@@ -251,28 +260,34 @@ def cmd_count(args: argparse.Namespace) -> None:
     )
     variants, sv_paths = _sv_counts(args, samples, cache_dir, scan=True)
     elapsed = time.perf_counter() - t0
+    rss_str = format_rss(show_peak=True)
     logger.info(
-        "[count] cached %d sample(s) under %s elapsed=%s %s",
+        "[count] cached %d sample(s) under %s | %s%s",
         len(res),
         cache_dir,
         format_duration(elapsed),
-        format_rss(),
+        f" | {rss_str}" if rss_str else "",
     )
-    if getattr(args, "summary_json", None):
-        write_summary_json(
-            args.summary_json,
-            {
-                "version": __version__,
-                "command": "count",
-                "samples": len(res),
-                "sites": len(sites),
-                "sv_sites": len(variants),
-                "cache_dir": str(cache_dir),
-                "sv_cache_files": [str(p) for p in sv_paths],
-                "timings_s": {"total": round(elapsed, 3)},
-                "peak_rss_mib": None if peak_rss_mib() is None else round(peak_rss_mib(), 2),
-            },
-        )
+    summary_json_path = getattr(args, "summary_json", None)
+    summary_txt_path = getattr(args, "summary_txt", None)
+    if summary_json_path or summary_txt_path:
+        pk = peak_rss_mib()
+        count_payload = {
+            "version": __version__,
+            "command": "count",
+            "samples": len(res),
+            "sites": len(sites),
+            "sv_sites": len(variants),
+            "cache_dir": str(cache_dir),
+            "sv_cache_files": [str(p) for p in sv_paths],
+            "timings_s": {"total": round(elapsed, 3)},
+            "peak_rss_mib": None if pk is None else round(pk, 2),
+        }
+        if summary_json_path:
+            write_summary_json(summary_json_path, count_payload)
+        if summary_txt_path:
+            write_summary_txt(summary_txt_path, count_payload)
+            logger.info("[count] summary report -> %s", summary_txt_path)
 
 
 def cmd_learn(args: argparse.Namespace) -> None:
@@ -314,6 +329,7 @@ def cmd_learn(args: argparse.Namespace) -> None:
         resume=args.resume,
         inference_options=options,
         summary_json=getattr(args, "summary_json", None),
+        summary_txt=getattr(args, "summary_txt", None),
     )
 
 
@@ -371,6 +387,7 @@ def cmd_call(args: argparse.Namespace) -> None:
         sv_em=args.sv_em,
         sv_em_iters=args.sv_em_iters,
         summary_json=getattr(args, "summary_json", None),
+        summary_txt=getattr(args, "summary_txt", None),
     )
 
 
@@ -496,6 +513,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         sv_em=args.sv_em,
         sv_em_iters=args.sv_em_iters,
         summary_json=getattr(args, "summary_json", None),
+        summary_txt=getattr(args, "summary_txt", None),
     )
 
 
@@ -526,7 +544,7 @@ def _add_logging_args(ap: argparse.ArgumentParser, *, is_root: bool = False) -> 
     ap.add_argument(
         "--log-file",
         default=default_file,
-        help="Optional log file path (appends timestamped logs in UTF-8)",
+        help="Optional plain-text log file path, e.g. run_log.txt (appends timestamped UTF-8 logs)",
     )
 
 
@@ -582,6 +600,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cnt.add_argument("--sample", help="Sample name for --fq")
     p_cnt.add_argument("--cache-dir", required=True, help="Output cache directory for .counts.npz / .obs.npz")
     p_cnt.add_argument("--summary-json", help="Optional path to write machine-readable JSON run summary")
+    p_cnt.add_argument("--summary-txt", help="Optional path to write a human-readable .txt run summary report")
     _add_kwin_args(p_cnt)
     _add_sv_args(p_cnt, count_only=True)
     _add_logging_args(p_cnt)
@@ -602,6 +621,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_lrn.add_argument("--em-max-samples", type=int, default=0, help="Max deepest samples to use for EM (0 = all)")
     p_lrn.add_argument("--resume", action="store_true", help="Resume from existing --out q.tsv")
     p_lrn.add_argument("--summary-json", help="Optional path to write machine-readable JSON run summary")
+    p_lrn.add_argument("--summary-txt", help="Optional path to write a human-readable .txt run summary report")
     _add_hmm_args(p_lrn)
     _add_logging_args(p_lrn)
     p_lrn.set_defaults(func=cmd_learn)
@@ -621,6 +641,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cal.add_argument("--site-only", action="store_true", help="Use count emissions even if .obs.npz exists")
     p_cal.add_argument("--out", required=True, help="Output VCF path (.vcf or .vcf.gz)")
     p_cal.add_argument("--summary-json", help="Optional path to write machine-readable JSON run summary")
+    p_cal.add_argument("--summary-txt", help="Optional path to write a human-readable .txt run summary report")
     _add_hmm_args(p_cal, can_estimate_copy_mismatch=True)
     _add_sv_args(p_cal)
     _add_logging_args(p_cal)
@@ -652,6 +673,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--resume-em", action="store_true", help="Resume EM from <work-dir>/panel_learned.q.tsv")
     p_run.add_argument("--no-freeze-panel", action="store_true", help="Do not pin original 0/1 panel entries when calling")
     p_run.add_argument("--summary-json", help="Optional path to write machine-readable JSON run summary")
+    p_run.add_argument("--summary-txt", help="Optional path to write a human-readable .txt run summary report")
     _add_kwin_args(p_run)
     _add_hmm_args(p_run, can_estimate_copy_mismatch=True)
     _add_sv_args(p_run)
@@ -680,7 +702,7 @@ def main(argv: list[str] | None = None) -> None:
         verbose=args.verbose,
     )
     logger.info(
-        "[polydose] version=%s cmd=%s python=%s numpy=%s rust_hmm=%s",
+        "[polydose] PolyDose %s | cmd=%s | Python %s | NumPy %s | Rust HMM: %s",
         __version__,
         args.cmd,
         platform.python_version(),

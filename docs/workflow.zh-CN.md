@@ -99,4 +99,4 @@ flowchart TD
 
 ## 运行日志与统计汇总
 
-所有子命令（子命令前后均可放置）均支持 `--log-level {DEBUG,INFO,WARNING,ERROR}`、`-v`/`--verbose`、`-q`/`--quiet` 与 `--log-file PATH`，输出带时间戳的样本/chunk 进度、吞吐速率、ETA、分阶段耗时与峰值内存 RSS。`count`、`learn`、`call`、`run` 另支持 `--summary-json PATH` 输出结构化 JSON 摘要。
+所有子命令（子命令前后均可放置）均支持 `--log-level {DEBUG,INFO,WARNING,ERROR}`、`-v`/`--verbose`、`-q`/`--quiet` 与 `--log-file PATH`（如 `run_log.txt`），输出带时间戳的纯文本样本/chunk 进度、吞吐速率、ETA、分阶段耗时与峰值内存 RSS。`count`、`learn`、`call`、`run` 另支持 `--summary-txt PATH`（人可读 `.txt` 运行报告）与 `--summary-json PATH`（结构化 JSON 摘要）。
