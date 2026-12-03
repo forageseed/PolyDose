@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use crate::engine::{Fragment, ReadEm};
 
 const GUIDE_WIDTH: usize = 64;
-const FRAME_BUDGET: usize = 2_000_000;
+pub const FRAME_BUDGET: usize = 2_000_000;
 const DENSE_INDEX_LIMIT: usize = 200_000;
 const FRAGMENT_FLOOR: f64 = 1e-30;
 
@@ -1053,6 +1053,7 @@ pub fn run(
     anchor_codes: &mut [u64],
     anchor_weights: &mut [f64],
     anchor_sizes: &mut [usize],
+    frame_budget: usize,
 ) -> BeamResult {
     let sites = input.alt.len();
     let width = opts.ploidy + 1;
@@ -1071,27 +1072,42 @@ pub fn run(
     let guides = Guides::new(&codec, opts.capacity, total, input.panel, input.alt, input.depth, opts.unif);
     let transition = Transition::new(&codec, total);
     let mut beam = Beam { opts, input, read_panel, codec, total, guides, transition };
-    let span = if sites.saturating_mul(opts.capacity) <= FRAME_BUDGET {
+    let span = if sites.saturating_mul(opts.capacity) <= frame_budget {
         sites
     } else {
         sites.isqrt().max(32)
     };
     let mut checkpoints = Vec::with_capacity(sites.div_ceil(span));
-    let mut prev = None;
+    let mut previous = None;
     let mut frames = Vec::new();
+    let mut buffered = Some(Vec::new());
+    let mut retained_cells = 0usize;
     for start in (0..sites).step_by(span) {
-        checkpoints.push(prev.take());
+        checkpoints.push(previous.take());
         frames.clear();
-        for t in start..sites.min(start + span) {
-            let (frame, candidates, retained) = beam.step(t, frames.last().or(checkpoints.last().unwrap().as_ref()));
-            let states = frame.states.len() as f64;
-            out.stats[0] = out.stats[0].max(states);
-            out.stats[1] += states;
+        let end = sites.min(start + span);
+        for t in start..end {
+            let (frame, candidates, retained) =
+                beam.step(t, frames.last().or(checkpoints.last().unwrap().as_ref()));
+            let states = frame.states.len();
+            retained_cells = retained_cells.saturating_add(states);
+            out.stats[0] = out.stats[0].max(states as f64);
+            out.stats[1] += states as f64;
             out.stats[2] = out.stats[2].max(candidates as f64);
             out.stats[3] = out.stats[3].min(retained);
             frames.push(frame);
+            if retained_cells > frame_budget {
+                // Fall back to bounded block replay when the actual retained
+                // frames, rather than the theoretical cap, exceed the budget.
+                buffered = None;
+            }
         }
-        prev = frames.last().cloned();
+        previous = frames.last().cloned();
+        if end < sites {
+            if let Some(buffered) = &mut buffered {
+                buffered.push(std::mem::take(&mut frames));
+            }
+        }
     }
     out.stats[1] /= sites as f64;
     let mut later: Option<Frame> = None;
@@ -1100,9 +1116,13 @@ pub fn run(
     for (block, checkpoint) in checkpoints.into_iter().enumerate().rev() {
         let start = block * span;
         if frames.is_empty() {
-            for t in start..sites.min(start + span) {
-                let (frame, _, _) = beam.step(t, frames.last().or(checkpoint.as_ref()));
-                frames.push(frame);
+            if let Some(buffered) = &mut buffered {
+                frames = buffered.pop().unwrap();
+            } else {
+                for t in start..sites.min(start + span) {
+                    let (frame, _, _) = beam.step(t, frames.last().or(checkpoint.as_ref()));
+                    frames.push(frame);
+                }
             }
         }
         for (offset, frame) in frames.drain(..).enumerate().rev() {
@@ -1166,5 +1186,26 @@ mod tests {
         candidates.truncate(n);
         candidates.sort_unstable_by_key(|c| c.code);
         assert_eq!(candidates.into_iter().map(|c| c.code).collect::<Vec<_>>(), [0, 1, 4]);
+    }
+    #[test]
+    fn checkpoint_replay_matches_buffered_smoothing() {
+        let (sites, haps, ploidy, capacity) = (73, 5, 4, 40);
+        let q: Vec<_> = (0..sites * haps).map(|i| if (i * 13 + i / 5) % 7 < 3 { 0.05 } else { 0.95 }).collect();
+        let alt: Vec<_> = (0..sites).map(|i| (i % 3) as f64).collect();
+        let d = vec![2.0; sites];
+        let rho = vec![0.02; sites];
+        let likelihood: Vec<_> = (0..sites * (ploidy + 1)).map(|i| 1.0 / (1 + i % 6) as f64).collect();
+        let opts = BeamOptions { haps, ploidy, capacity, mass: 0.999, unif: 0.05, parallel: false, collect_em: true };
+        let verify = |budget| {
+            let inputs = BeamInputs {
+                alt: &alt, depth: &d, panel: &q, likelihood: &likelihood, rho: &rho, read: None,
+            };
+            let mut codes = vec![0; 3 * capacity];
+            let mut weights = vec![0.0; 3 * capacity];
+            let mut sizes = [0; 3];
+            let result = run(opts, inputs, &q, &[0, 33, 72], &mut codes, &mut weights, &mut sizes, budget);
+            (result.post, result.em, result.stats, codes, weights, sizes)
+        };
+        assert_eq!(verify(FRAME_BUDGET), verify(1));
     }
 }

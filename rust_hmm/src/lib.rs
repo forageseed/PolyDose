@@ -355,7 +355,9 @@ pub unsafe extern "C" fn pd_hmm_pruned(
             let mut codes = vec![0; stride];
             let mut weights = vec![0.0; stride];
             let mut sizes = vec![0; anchors];
-            let result = pruned::run(opts, inputs, xr, anchor_sites, &mut codes, &mut weights, &mut sizes);
+            let result = pruned::run(
+                opts, inputs, xr, anchor_sites, &mut codes, &mut weights, &mut sizes, pruned::FRAME_BUDGET,
+            );
             (result, codes, weights, sizes)
         };
         let slots = if batch > 1 { threads.min(batch) } else { threads };
