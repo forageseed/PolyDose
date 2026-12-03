@@ -1,6 +1,6 @@
 include kwin/Cargo.toml kwin/Cargo.lock
 include rust_hmm/Cargo.toml rust_hmm/Cargo.lock
-include docs/algorithm-options.md
+include docs/algorithm-options.md docs/algorithm-options.zh-CN.md
 include examples/generate_tiny_example.py
 recursive-include kwin/src *.rs
 recursive-include rust_hmm/src *.rs

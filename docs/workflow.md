@@ -43,7 +43,7 @@ flowchart TD
     end
 
     ASM --> P1 --> P2 --> P4
-    VCF -- "vcf_to_panel.py" --> P2
+    VCF -- "polydose panel" --> P2
     REF --> P1
     COH --> P3 --> P4
     P2 -. "used as is without a cohort" .-> P5
@@ -67,10 +67,11 @@ flowchart TD
 | Step | Input | Output | Notes |
 |---|---|---|---|
 | Panel: read out from assemblies | phased assemblies, reference, candidate SNPs | SNP × haplotype matrix of 0/1/missing | see [method §2](method.md) |
-| Panel: cohort EM learning | that matrix (may be absent), allele counts of an unphased cohort | panel q | known alleles stay fixed; only missing alleles and added haplotypes are learned; with no assemblies everything is learned |
+| Panel: cohort EM learning | that matrix (may be absent), allele counts of an unphased cohort | panel q | known alleles stay fixed (`augment`); or all haplotypes learned from scratch (`denovo`) |
 | Counting: alignment route | reads, reference | per-read observations at SNPs | most accurate, needs whole-genome alignment |
-| Counting: kwin | reads, k-mer index | same | no alignment, scans raw FASTQ |
-| HMM calling | panel q, read observations | dosage posterior, call, posterior mean | samples are independent and run in parallel |
+| Counting: kwin / kwin sv | reads, k-mer index or SV breakpoint table | SNP counts/fragments and DEL/INS breakpoint counts | no alignment, scans raw FASTQ |
+| HMM calling | panel q, read observations or counts | dosage posterior, call, posterior mean | uses `rust_hmm` exact engine, with window preselection and beam pruning for large panels / high ploidy; see [algorithm-options.md](algorithm-options.md) |
+| SV joint calling (optional) | anchor SNP state posteriors, SV breakpoint counts, carrier matrix | DEL/INS dosage posteriors in the joint VCF | refines noisy SV carrier panels via `sv-em` |
 | Cohort LD term | allele counts of the learning cohort, posterior means of a first pass | adjusted dosage posterior | optional; a small gain at heterozygous sites only |
 
 ## Three ways to get a panel
@@ -87,10 +88,11 @@ These are for 18 test samples, 281k SNPs, read-level emission and the alignment 
 
 | Part | Status |
 |---|---|
-| Panel read-out, alignment-route counting, HMM calling, read-level emission | prototype, validated on alfalfa chromosome 1 |
-| Cohort EM panel learning | prototype, validated |
-| kwin alignment-free counting | prototype, validated; 0.5–2.6 points below the alignment route on whole-genome reads |
+| Panel read-out, alignment-route counting, HMM calling, read-level emission | validated on alfalfa chromosome 1 |
+| Cohort EM panel learning (`augment`, `relearn`, `denovo`) | validated on alfalfa chromosome 1 (`polydose learn` / `run`) |
+| `kwin` alignment-free SNP counting | validated on alfalfa chromosome 1; 0.5–2.6 points below the alignment route on whole-genome reads |
+| Native `rust_hmm` engine, large-panel preselection, 6×/8× beam pruning, Beta-Binomial & depth guard | implemented in CLI and verified on synthetic cohorts ([algorithm-options.md](algorithm-options.md)); pending real whole-genome / multi-species benchmarks |
+| Structural-variant (`DEL`/`INS`) breakpoint counting & joint calling | implemented in CLI (`kwin sv`, `--sv-sites`, `--sv-panel`, `--sv-em`) and verified on synthetic cohorts; deletion feasibility on alfalfa chr1 in [sv-feasibility.md](sv-feasibility.md) |
 | Cohort LD term | experimental; heterozygous accuracy at 2× 0.741 → 0.760, hard accuracy unchanged |
-| Panel from a phased VCF (PGGB, Minigraph-Cactus) | implemented: [`scripts/vcf_to_panel.py`](../scripts/vcf_to_panel.py). Checked by a round trip of the alfalfa panel (245,743 sites × 16 haplotypes, every cell identical; 10 s, 0.16 GB); not yet run on a VCF written by a graph tool |
-| Structural-variant genotyping | not implemented; feasibility assessed in [sv-feasibility.md](sv-feasibility.md): flanking SNPs alone find 59% of carriers, so SVs need their own read evidence |
-| Whole-genome runs, ploidy 6 and 8 | not validated |
+| Panel from a phased VCF (PGGB, Minigraph-Cactus) | implemented in CLI (`polydose panel` / [`scripts/vcf_to_panel.py`](../scripts/vcf_to_panel.py)); checked by round trip of the alfalfa panel (245,743 sites × 16 haplotypes) |
+| Real whole-genome runs, real 6× and 8× benchmarks | pending server benchmarks |

@@ -43,7 +43,7 @@ flowchart TD
     end
 
     ASM --> P1 --> P2 --> P4
-    VCF -- "vcf_to_panel.py" --> P2
+    VCF -- "polydose panel" --> P2
     REF --> P1
     COH --> P3 --> P4
     P2 -. "没有群体数据时直接用" .-> P5
@@ -67,10 +67,11 @@ flowchart TD
 | 步骤 | 输入 | 输出 | 说明 |
 |---|---|---|---|
 | 面板：从组装读出 | 分相组装、参考、候选 SNP | SNP × 单倍型的 0/1/缺失矩阵 | 见 [方法 §2](method.zh-CN.md) |
-| 面板：群体 EM 学习 | 上一步的矩阵（可以没有）、未分相群体的等位计数 | 面板 q | 已有等位保持不变，只学缺失的等位和新增的单倍型；没有组装时全部从头学 |
+| 面板：群体 EM 学习 | 上一步的矩阵（可以没有）、未分相群体的等位计数 | 面板 q | 已有等位保持不变（`augment`），只学缺失和新增单倍型；没有组装时全部从头学（`denovo`） |
 | 数读段：比对路线 | 读段、参考 | 每条读段在各 SNP 上的观测 | 最准，但要做全基因组比对 |
-| 数读段：kwin | 读段、k-mer 索引 | 同上 | 不比对，直接扫原始 fastq |
-| HMM 判型 | 面板 q、读段观测 | 剂量后验、判型、后验均值 | 每个样本独立，可并行 |
+| 数读段：`kwin` / `kwin sv` | 读段、k-mer 索引或 SV 断点表 | SNP 计数/片段观测与 DEL/INS 断点计数 | 不比对，直接扫原始 FASTQ |
+| HMM 判型 | 面板 q、读段观测或计数 | 剂量后验、判型、后验均值 | 使用 `rust_hmm` 精确引擎；大面板和高倍体自动启用按窗预选与束搜索剪枝，见 [algorithm-options.zh-CN.md](algorithm-options.zh-CN.md) |
+| SV 联合分型（可选） | 锚点 SNP 状态后验、SV 断点计数、载体矩阵 | 联合 VCF 中的 DEL/INS 剂量后验 | 可通过 `sv-em` 修正嘈杂的 SV 载体面板 |
 | 群体 LD 项 | 学习群体的等位计数、第一遍的后验均值 | 修正后的剂量后验 | 可选，只对杂合位点有小幅提高 |
 
 ## 面板的三种来源
@@ -87,10 +88,11 @@ flowchart TD
 
 | 部分 | 状态 |
 |---|---|
-| 面板读出、比对路线计数、HMM 判型、读段级发射 | 原型已验证（苜蓿 1 号染色体） |
-| 群体 EM 学习面板 | 原型已验证 |
-| kwin 免比对计数 | 原型已验证，全基因组读段上比比对路线低 0.5–2.6 个百分点 |
+| 面板读出、比对路线计数、HMM 判型、读段级发射 | 已在苜蓿 1 号染色体上验证 |
+| 群体 EM 学习面板（`augment`、`relearn`、`denovo`） | 已在苜蓿 1 号染色体上验证（`polydose learn` / `run`） |
+| `kwin` 免比对 SNP 计数 | 已在苜蓿 1 号染色体上验证；全基因组读段上比比对路线低 0.5–2.6 个百分点 |
+| 原生 `rust_hmm` 引擎、大面板预筛选、6×/8× 束搜索剪枝、Beta-Binomial 与高深度保护 | 已接入 CLI 并完成合成队列验证（[algorithm-options.zh-CN.md](algorithm-options.zh-CN.md)），待真实全基因组与多物种评测 |
+| 结构变异（`DEL`/`INS`）断点计数与联合分型 | 已接入 CLI（`kwin sv`、`--sv-sites`、`--sv-panel`、`--sv-em`）并完成合成队列验证；苜蓿 1 号染色体缺失可行性见 [sv-feasibility.zh-CN.md](sv-feasibility.zh-CN.md) |
 | 群体 LD 项 | 试验性，2× 杂合准确率 0.741 → 0.760，总准确率不变 |
-| 从已分相 VCF（PGGB、Minigraph-Cactus）读入面板 | 已实现：[`scripts/vcf_to_panel.py`](../scripts/vcf_to_panel.py)。用苜蓿面板做了往返验证（245,743 个位点 × 16 条单倍型，全部一致；10 秒，0.16 GB）；还没有在图工具实际输出的 VCF 上跑过 |
-| 结构变异分型 | 尚未实现；可行性评估见 [sv-feasibility.zh-CN.md](sv-feasibility.zh-CN.md)：只靠侧翼 SNP 只能找回 59% 的携带者，结构变异需要自己的读段证据 |
-| 全基因组运行、六倍体和八倍体 | 尚未验证 |
+| 从已分相 VCF（PGGB、Minigraph-Cactus）读入面板 | 已接入 CLI（`polydose panel` / [`scripts/vcf_to_panel.py`](../scripts/vcf_to_panel.py)），用苜蓿面板做了 245,743 位点 × 16 单倍型往返验证 |
+| 真实全基因组运行、真实 6× 与 8× 基准评测 | 待服务器评测 |

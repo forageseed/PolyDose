@@ -96,26 +96,39 @@ Outputs per SNP:
 | u (uniform jump share) | 0.05 | fixed |
 | ε (sequencing error) | 0.01 | fixed |
 
-### 4.6 No allele-bias correction
+### 4.6 Default allele-bias setting and optional robust emissions
 
-We tested an updog-style bias *p = f / (f + h(1 − f))* fitted by EM, and it is off by default:
+We tested an updog-style bias *p = f / (f + h(1 − f))* fitted by EM, and it remains off by default:
 - **Per-site *h*:** overfits at low depth with a loose prior (−2 points of accuracy), and shrinks to *h* ≈ 1 with no effect under a tight prior.
 - **Fixed *h*:** learned on the tuning half at full depth and applied to the test half, it changed accuracy by less than ±0.4 points.
 
+For cohorts with count overdispersion, global reference bias, or collapsed-repeat depth spikes, PolyDose provides opt-in extensions ([algorithm-options.md](algorithm-options.md)):
+- **Beta-Binomial and ALT-odds bias (`--emission betabinom`, `--ref-bias`):** replaces the binomial read likelihood with a Beta-Binomial intraclass correlation ρ and optional global ALT-odds multiplier, both optionally estimated from flanking-imputed masked pilot sites (`--estimate-emission`).
+- **High-depth repeat protection (`--max-depth-ratio`):** caps effective site depth at a multiple of each sample's covered-site median while attenuating dosage contrast toward 1, and filters fragment observations landing on capped sites without discarding normal-depth observations on the same fragment.
+- **Copy mismatch estimation (`--estimate-copy-mismatch`):** fits θ on masked reference-panel pilot SNPs against observed reads.
+
+### 4.7 Read-level emission, panel EM, scaling and SVs
+
+- **Read-level fragment emission.** Reads/fragments covering multiple SNPs are scored coherently per copy with mismatch rate `read_err`, preserving local phase across SNPs while keeping configured site-level count likelihoods for the final dosage posterior.
+- **Cohort EM panel learning.** Missing panel entries, augmented new haplotypes (`augment`), or entirely assembly-free panels (`denovo`) are learned from unphased cohort counts via chunked forward–backward EM.
+- **Structured Rust transitions & checkpointing (`rust_hmm`).** Exact forward–backward exploits the fact that distinct single-copy neighbours share a `(P−1)`-copy remainder multiset, summing remainder groups rather than storing an explicit sparse transition matrix, and uses block checkpoints to bound memory.
+- **Large panels & high ploidy.** When `C(H+P−1, P)` exceeds 15,000 states, per-window haplotype preselection (`--max-panel-haps`) chooses a non-redundant local subset via weighted least-squares copy fitting; if the local state space still exceeds the threshold, a 64-bit packed active-state beam HMM (`--beam-max-states`, `--beam-mass`) expands only single-copy neighbours of retained states plus local jump proposals.
+- **DEL/INS joint calling (`kwin sv` + `polydose/sv.py`).** Breakpoint windows (left/right reference and ALT junction, 30 bp) are tallied with tolerant matching (`≤ 2` mismatches with 15 bp exact anchor, `≥ 3` mismatch margin over the opponent allele, paired-mate deduplication). Each SV borrows the copy-state posterior of the nearest SNP on the same chromosome, optionally updates noisy carrier panels via EM (`--sv-em`), and outputs symbolic `<DEL>`/`<INS>` records in the joint VCF.
+
 ## 5. Cost
 
-On alfalfa chr1, with 50,000 SNPs and 3,876 states, one depth for 18 samples takes a few minutes and about 3 GB of memory. Time and memory scale with SNPs × states.
+On alfalfa chr1, with 50,000 SNPs and 3,876 states, one depth for 18 samples in the original Python/SciPy implementation takes a few minutes and about 3 GB of memory, scaling with SNPs × states. The optional native `rust_hmm` backend reduces both runtime and peak memory by over an order of magnitude on exact inference, and window preselection + beam pruning bound cost for larger panels and 6×/8× ploidies.
 
 ## 6. Limitations and next steps
 
-- **Panel coverage.** A haplotype that is missing from the panel is approximated by its closest panel haplotype plus θ. Larger and closer panels help. Large panels will need per-region pre-selection of candidate haplotypes, as in IMPUTE2 and GLIMPSE.
-- **Sites.** Only biallelic SNPs are handled so far; indels and multi-allelic sites need their own emission.
-- **Reads spanning several SNPs** carry phase information that the per-site binomial ignores. A read-level emission, as in QUILT, is planned.
-- **Validation.** Only one chromosome of one species so far. See [benchmark.md](benchmark.md).
+- **Real whole-genome and multi-species validation.** Real-data accuracy benchmarks currently cover alfalfa chromosome 1 (tetraploid). Real whole-genome runs, real 6×/8× datasets, and additional species remain to be benchmarked.
+- **Non-DEL/INS and multi-allelic variation.** Biallelic SNPs and biallelic DEL/INS breakpoints are supported; inversions, translocations, and multi-allelic sites are not yet modelled.
+- **`kwin` whole-genome heterozygous gap.** On whole-genome alfalfa reads at 10×, `kwin v2` still trails `bwa-mem2` by ~3.8 points on heterozygous SNPs; diagnosing and closing that gap is ongoing.
+- **Panel coverage.** While cohort EM and window preselection help scale panels, haplotypes absent from both the assemblies and learning cohort remain approximated by their closest founder plus θ.
 
 ## 7. Relation to other methods
 
-- **QUILT and GLIMPSE2.** Same copying model for low-coverage data, with 2-copy states.
+- **STITCH, QUILT and GLIMPSE2.** Same Li–Stephens copying framework for low-coverage data (STITCH for cohort EM without a panel, QUILT for read-aware phasing, GLIMPSE2 for large-panel chunking), originally designed for 2-copy diploids.
 - **MAPpoly, polyqtlR and PolyOrigin.** Polyploid haplotype HMMs that need F1 or multiparental pedigrees.
 - **updog, polyRAD and fitPoly.** Per-site dosage callers. polyRAD can add linkage-based priors.
 - **varigraph.** A k-mer graph genotyper. Its polyploid mode only allowed states that copy a whole panel individual; see [JiaoLab2021/varigraph#23](https://github.com/JiaoLab2021/varigraph/pull/23).

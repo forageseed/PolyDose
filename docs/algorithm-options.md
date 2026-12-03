@@ -1,5 +1,7 @@
 # Optional native HMM, larger panels and SV calling
 
+**English** | [中文](algorithm-options.zh-CN.md)
+
 From the source checkout, build the two Rust crates with Cargo on Windows or Linux.
 
 ~~~sh
