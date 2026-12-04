@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use rayon::prelude::*;
 
 use crate::transition::Model;
@@ -259,22 +261,27 @@ impl Site<'_> {
     }
 }
 
+pub struct Fragment {
+    pub observations: Range<usize>,
+    pub probs: Vec<f32>,
+}
+
 pub struct Reads {
-    fragment_probs: Vec<Vec<Vec<f32>>>,
+    fragments: Vec<Vec<Fragment>>,
 }
 
 impl Reads {
-    pub fn new(model: &Model, q: &[f32], obs_ids: &[u64], sites: &[u64], alleles: &[u8], read_err: f32) -> Self {
-        let mut fragment_probs = vec![Vec::new(); q.len() / model.haps];
+    pub fn new(haps: usize, q: &[f32], obs_ids: &[u64], sites: &[u64], alleles: &[u8], read_err: f32) -> Self {
+        let mut fragments: Vec<Vec<Fragment>> = (0..q.len() / haps).map(|_| Vec::new()).collect();
         let mut start = 0;
         while start < obs_ids.len() {
             let mut end = start + 1;
             while end < obs_ids.len() && obs_ids[end] == obs_ids[start] {
                 end += 1;
             }
-            let mut log_prob = vec![0.0; model.haps];
+            let mut log_prob = vec![0.0; haps];
             for i in start..end {
-                let row = &q[sites[i] as usize * model.haps..][..model.haps];
+                let row = &q[sites[i] as usize * haps..][..haps];
                 for (log, &alt_prob) in log_prob.iter_mut().zip(row) {
                     let p = if alleles[i] == 1 { alt_prob } else { 1.0 - alt_prob };
                     *log += (p * (1.0 - read_err) + (1.0 - p) * read_err).max(FLOOR).ln();
@@ -285,20 +292,25 @@ impl Reads {
                 *value = (*value - max).exp();
             }
             let anchor = sites[start + (end - start) / 2] as usize;
-            fragment_probs[anchor].push(log_prob);
+            fragments[anchor].push(Fragment { observations: start..end, probs: log_prob });
             start = end;
         }
-        Self { fragment_probs }
+        Self { fragments }
+    }
+
+    pub fn at(&self, site: usize) -> &[Fragment] {
+        &self.fragments[site]
     }
 
     fn emissions(&self, model: &Model, site: usize, out: &mut [f32]) {
-        let fragments = &self.fragment_probs[site];
+        let fragments = self.at(site);
         if fragments.is_empty() {
             out.fill(1.0);
             return;
         }
         out.fill(0.0);
-        for p in fragments {
+        for fragment in fragments {
+            let p = &fragment.probs;
             for (value, copies) in out.iter_mut().zip(model.states.chunks_exact(model.ploidy)) {
                 let summed: f32 = copies.iter().map(|&h| p[h]).sum();
                 *value += (summed / model.ploidy as f32).max(FLOOR).ln();
@@ -312,9 +324,41 @@ impl Reads {
 }
 
 #[derive(Clone, Copy)]
+pub struct ReadEm<'a> {
+    pub reads: &'a Reads,
+    pub sites: &'a [u64],
+    pub alleles: &'a [u8],
+    pub read_err: f32,
+}
+
+impl ReadEm<'_> {
+    pub fn add_fragment(&self, fragment: &Fragment, q: &[f32], weights: &[f64], stat: &mut [[f64; 2]]) {
+        let haps = weights.len();
+        let error = f64::from(self.read_err);
+        for i in fragment.observations.clone() {
+            let start = self.sites[i] as usize * haps;
+            let (like_alt, like_ref) = if self.alleles[i] == 1 {
+                (1.0 - error, error)
+            } else {
+                (error, 1.0 - error)
+            };
+            for h in 0..haps {
+                let alt = f64::from(q[start + h]);
+                let alt_evidence = alt * like_alt;
+                let total = alt_evidence + (1.0 - alt) * like_ref;
+                let conditional = if total > 0.0 { alt_evidence / total } else { alt };
+                stat[start + h][0] += weights[h] * conditional;
+                stat[start + h][1] += weights[h];
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub enum Mode<'a> {
     Site,
     Read(&'a Reads),
+    ReadEm(ReadEm<'a>),
     Em { alt: &'a [f32], depth: &'a [f32] },
 }
 
@@ -379,9 +423,14 @@ impl Pass<'_> {
         let model = self.panel.model;
         let width = model.ploidy + 1;
         let start = (t * self.batch + self.sample) * width;
-        let likelihood = &self.likelihood[start..start + width];
-        match self.mode {
-            Mode::Read(reads) => reads.emissions(model, t, emissions),
+        let fragments = match self.mode {
+            Mode::Read(reads) => Some(reads),
+            Mode::ReadEm(input) => Some(input.reads),
+            _ => None,
+        };
+        let likelihood = if fragments.is_none() { &self.likelihood[start..start + width] } else { &[] };
+        match fragments {
+            Some(reads) => reads.emissions(model, t, emissions),
             _ => self.panel.at(t, &mut self.codes).emissions(
                 model, likelihood, emissions, &mut self.dosage, &mut self.class_emissions,
             ),
@@ -396,7 +445,7 @@ impl Pass<'_> {
         if normalize(&mut self.prev) >= f64::from(f32::MIN_POSITIVE) {
             return true;
         }
-        if !matches!(self.mode, Mode::Read(_)) {
+        if fragments.is_none() {
             self.panel.at(t, &mut self.codes).rescale_emissions(
                 model, likelihood, &self.scratch, emissions, &mut self.dosage,
                 &mut self.weighted, &mut self.class_mass,
@@ -457,6 +506,10 @@ impl Pass<'_> {
                 }
             }
             Output::Em(stat) => {
+                if let Mode::ReadEm(input) = self.mode {
+                    self.record_read_em(input, t, alpha, stat);
+                    return;
+                }
                 let Mode::Em { alt, depth } = self.mode else { unreachable!() };
                 let idx = t * self.batch + self.sample;
                 if depth[idx] == 0.0 || !supported {
@@ -494,6 +547,34 @@ impl Pass<'_> {
             }
         }
     }
+    fn record_read_em(&mut self, input: ReadEm<'_>, t: usize, alpha: &[f32], stat: &mut [[f64; 2]]) {
+        let fragments = input.reads.at(t);
+        if fragments.is_empty() {
+            return;
+        }
+        let normalizer: f64 = alpha.iter().zip(&self.beta)
+            .map(|(&a, &b)| f64::from(a) * f64::from(b))
+            .sum();
+        let model = self.panel.model;
+        for fragment in fragments {
+            self.membership.fill(0.0);
+            for ((&a, &b), copies) in alpha.iter().zip(&self.beta).zip(model.states.chunks_exact(model.ploidy)) {
+                let mass = if normalizer > 0.0 {
+                    f64::from(a) * f64::from(b) / normalizer
+                } else {
+                    f64::from(a)
+                };
+                let total: f64 = copies.iter().map(|&hap| f64::from(fragment.probs[hap])).sum();
+                if total > 0.0 {
+                    let weight = mass / total;
+                    for &hap in copies {
+                        self.membership[hap] += weight * f64::from(fragment.probs[hap]);
+                    }
+                }
+            }
+            input.add_fragment(fragment, self.panel.q, &self.membership, stat);
+        }
+    }
 }
 
 pub fn run_sample(
@@ -512,7 +593,7 @@ pub fn run_sample(
     let sites = rho.len();
     let width = model.ploidy + 1;
     let mut out = match mode {
-        Mode::Em { .. } => Output::Em(vec![[0.0; 2]; sites * model.haps]),
+        Mode::Em { .. } | Mode::ReadEm(_) => Output::Em(vec![[0.0; 2]; sites * model.haps]),
         _ => Output::Post(vec![0.0; sites * width]),
     };
     if sites == 0 {
