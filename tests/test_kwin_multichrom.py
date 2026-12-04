@@ -177,3 +177,78 @@ def test_kwin_multichrom_and_decoy(tmp_path: Path) -> None:
             assert al == 1
         else:
             assert al == 0
+
+
+def test_kwin_extends_unambiguous_anchors_without_replacing_near_mate(tmp_path: Path) -> None:
+    rng = np.random.default_rng(367)
+    chromosome = _rand_seq(rng, 1500)
+    starts = (200, 860)
+    target_offset = 105
+    clean, other = (chromosome[start : start + 150] for start in starts)
+
+    def divergent(read: str, alt: bool = True) -> str:
+        bases = list(read)
+        # Private variants break every 25-mer near the target. Only the prefix
+        # of the read supplies the two disjoint anchors on the correct diagonal.
+        for offset in (84, 106, 128):
+            bases[offset] = _alt_base(bases[offset])
+        if alt:
+            bases[target_offset] = _alt_base(bases[target_offset])
+        return "".join(bases)
+
+    extended = divergent(clean)
+    conflicting = divergent(clean, alt=False)
+    bad_bridge = list(extended)
+    for offset in (79, 80, 81):
+        bad_bridge[offset] = _alt_base(bad_bridge[offset])
+    competing = divergent(other)
+    # The private variants in this tail allow it to carry unique chr2 anchors
+    # even though it was generated from a different chr1 locus.
+    suffix_start = 250
+    chr2 = (
+        _rand_seq(rng, suffix_start)
+        + competing[115:]
+        + _rand_seq(rng, 515)
+    )
+    ref_fa = tmp_path / "ref.fa"
+    ref_fa.write_text(f">chr1\n{chromosome}\n>chr2\n{chr2}\n", encoding="ascii")
+    site_rows = [
+        ("chr1", begin + target_offset + 1, chromosome[begin + target_offset])
+        for begin in starts
+    ] + [("chr2", 390, chr2[389])]
+    sites_tsv = tmp_path / "sites.tsv"
+    sites_tsv.write_text(
+        "".join(f"{chrom}\t{pos}\t{ref}\t{_alt_base(ref)}\n" for chrom, pos, ref in site_rows),
+        encoding="ascii",
+    )
+    reads = tmp_path / "reads.fq.gz"
+    _write_fq_gz(
+        reads,
+        [
+            ("extended/1", extended),
+            ("extended/2", _revcomp(extended)),
+            ("near-priority/1", extended),
+            ("near-priority/2", _revcomp(clean)),
+            ("contradictory/1", extended),
+            ("contradictory/2", _revcomp(conflicting)),
+            ("bridge-mismatches", "".join(bad_bridge)),
+            ("only-overlapping-anchors", extended[40:]),
+            ("different-diagonal", competing),
+        ],
+    )
+    counts, observations = scan_sample_fastq(
+        sample="test",
+        fq_paths=[reads],
+        ref_fa=ref_fa,
+        sites=load_sites(sites_tsv),
+        cache_dir=tmp_path / "cache",
+        kwin_threads=2,
+    )
+    with np.load(counts) as result:
+        np.testing.assert_array_equal(result["ref"], [1, 0, 0])
+        np.testing.assert_array_equal(result["alt"], [1, 0, 0])
+    assert observations is not None
+    with np.load(observations) as result:
+        assert len(np.unique(result["frag"])) == 2
+        np.testing.assert_array_equal(result["site"], [0, 0])
+        np.testing.assert_array_equal(np.sort(result["allele"]), [0, 1])
