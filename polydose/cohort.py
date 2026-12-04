@@ -1099,9 +1099,10 @@ def joint_call_cohort(
     reused_chunks = new_chunks = 0
     checkpoint_prep_s = reuse_s = assembly_s = 0.0
     compression_threads = min(4, max(1, nproc))
-    with ExitStack() as workers:
+    # Forked workers inherit the bgzip pipe. Join them before the writer waits for EOF.
+    with ExitStack() as output:
         ctx_root = pool = None
-        with ExitStack() as output:
+        with ExitStack() as workers:
             if resume:
                 t_checkpoint = time.perf_counter()
                 plan = list(chromosome_chunks())
@@ -1289,8 +1290,8 @@ def joint_call_cohort(
                 )
             else:
                 out_path = Path(out_vcf_path)
-            t_close = time.perf_counter()
-        write_s += time.perf_counter() - t_close + assembly_s
+        t_close = time.perf_counter()
+    write_s += time.perf_counter() - t_close + assembly_s
 
     total_s = time.perf_counter() - t_start
     total_cells = max(1, total_sites * max(1, n_samples))
