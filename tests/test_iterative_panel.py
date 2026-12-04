@@ -56,6 +56,59 @@ def test_repeated_copies_keep_track_labels_when_one_copy_switches():
     np.testing.assert_array_equal(haps[4:], np.tile(panel[0, states[1]], (3, 1)))
 
 
+def test_zero_depth_preserves_copy_and_allele_consensus():
+    panel = np.array([[0, 0, 0, 1, 0], [0, 0, 0, 1, 1], [0, 0, 0, 1, 0]])
+    states = np.array([[0, 1, 2, 3], [0, 1, 2, 4]])
+    anchors = {0: (states, np.array([0.9, 0.1])),
+               1: (states, np.array([0.6, 0.4])),
+               2: (states, np.array([0.6, 0.4]))}
+    depth = np.zeros(3)
+    soft = extract_phased_haplotypes("donor", panel, anchors, depth, depth, 4).probabilities
+    np.testing.assert_allclose(soft, [[0, 0, 0, 1], [0, 0, 0, 1], [0, 0, 0, 0.6]], atol=1e-6)
+    masked = extract_phased_haplotypes(
+        "donor", panel, anchors, depth, depth, 4, options=PhasingOptions(low_confidence="nan"),
+    ).probabilities
+    np.testing.assert_array_equal(masked[:2], soft[:2])
+    assert np.isnan(masked[2, 3]) and np.count_nonzero(np.isnan(masked)) == 1
+
+
+def test_hmm_dosage_is_allocated_once_to_the_copies():
+    panel = np.array([[0, 0, 0, 0], [1, 0, 0, 0]])
+    state = (np.array([[0, 1, 2, 3]]), np.array([1.0]))
+    # The dosage posterior features a new allele at site 0 and an extra ALT
+    # copy at site 1. A second count update would change the allocated dosage.
+    dosage = np.array([[0, 0, 1, 0, 0], [0, 0.1, 0.9, 0, 0]])
+    q = extract_phased_haplotypes(
+        "donor", panel, {0: state, 1: state}, [3, 6], [12, 12], 4, dosage_posterior=dosage,
+    ).probabilities
+    np.testing.assert_allclose(q[0], 0.5)
+    np.testing.assert_allclose(q.sum(axis=1), [2, 1.9], atol=2e-5)
+    assert q[1, 0] > 0.95
+
+
+@pytest.mark.parametrize("dense", [1, 2])
+def test_anchor_stride_follows_local_donor_depth(monkeypatch, dense):
+    recorded = {}
+    original = ChunkInference.call_sample
+
+    def traced(self, alt, depth, *args, state_posteriors=None, **kwargs):
+        if state_posteriors is not None:
+            recorded[int(depth[0])] = tuple(state_posteriors)
+        return original(self, alt, depth, *args, state_posteriors=state_posteriors, **kwargs)
+
+    monkeypatch.setattr(ChunkInference, "call_sample", traced)
+    ref = np.tile([[0, 1]], (10, 1))
+    dp = np.tile([2, 12], (10, 1))
+    chunk, = iterative_dynamic_call(
+        np.arange(10), ref, dp // 2, dp, ("target", "deep"), ploidy=2,
+        target_sample_ids=("target",), inference_options=InferenceOptions(engine="python"),
+        phasing_options=PhasingOptions(dense_anchor_stride=dense),
+    )
+    assert recorded[2] == (0, 8, 9)
+    assert recorded[12] == tuple(dict.fromkeys((*range(0, len(ref), dense), len(ref) - 1)))
+    assert chunk.rounds[-1].selections[0].target_sample_id == "target"
+
+
 def test_leave_one_out_precedes_compression_and_ancestry_is_excluded():
     rng = np.random.default_rng(63)
     ref = rng.integers(0, 2, (80, 4)).astype(np.float32)
@@ -82,6 +135,32 @@ def test_leave_one_out_precedes_compression_and_ancestry_is_excluded():
         assert all(bank.owners[i] not in {"target", "proxy"} for i in chosen)
         assert all("target" not in bank.sources[i] for i in chosen)
     assert any(bank.owners[i] == "peer" for i in bank.available_indices("target"))
+
+
+def test_reserved_columns_are_best_base_matches_and_donors_fill_spare_slots():
+    rng = np.random.default_rng(68)
+    ref = rng.integers(0, 2, (95, 7)).astype(np.float32)
+    peer = rng.integers(0, 2, (95, 8)).astype(np.float32)
+    dp = np.full(len(ref), 8)
+    alt = 2 * (ref[:, 2] + ref[:, 3] + peer[:, 4] + peer[:, 7])
+    _, best = select_chunk_haplotypes(ref, alt, dp, 4, 3)
+    bank = DynamicCohortPanel(ref, [
+        PhasedHaplotypes("target", peer[:, :4], np.ones(4)),
+        PhasedHaplotypes("proxy", peer[:, 4:], np.ones(4), frozenset({"target"})),
+        PhasedHaplotypes("peer", peer, np.ones(8)),
+    ])
+    q, chosen = select_dynamic_window_haplotypes(
+        bank, alt, dp, 4, "target", coarse_k=8, max_panel_haps=6, reserve_base_haps=3, near_hamming=0.01,
+    )
+    np.testing.assert_array_equal(chosen[chosen < ref.shape[1]], best)
+    np.testing.assert_array_equal(q, bank.probabilities[:, chosen])
+    assert [bank.owners[i] for i in chosen] == [None] * 3 + ["peer"] * 3
+    assert all("target" not in bank.sources[i] for i in chosen)
+    no_donors = DynamicCohortPanel(ref)
+    _, picked = select_dynamic_window_haplotypes(
+        no_donors, alt, dp, 4, "target", max_panel_haps=6, reserve_base_haps=3,
+    )
+    assert len(picked) == 6 and set(best) <= set(picked)
 
 
 def _sample_fragments(copies, rng, mean_depth):
@@ -178,6 +257,53 @@ def test_empty_donor_pool_matches_fixed_panel():
     depth = np.array([[1], [0], [1]])
     chunk, = iterative_dynamic_call(np.array([1, 2, 3]), reference, depth, depth, ("a",), donor_sample_ids=())
     np.testing.assert_array_equal(chunk.rounds[0].posterior, chunk.rounds[1].posterior)
+
+
+@pytest.mark.parametrize("cap", [16, 20, 24])
+def test_learned_panel_base_uses_frozen_emissions_and_respects_slots(cap):
+    rng = np.random.default_rng(158)
+    n = 32
+    reference = rng.integers(0, 2, (n, 16)).astype(np.float32)
+    reference[1::4, 5] = np.nan
+    q = rng.uniform(0.04, 0.96, (n, 20)).astype(np.float32)
+    positions = np.arange(n) * 75
+    samples = ("target", "peer1", "peer2")
+    dp = np.tile([3, 12, 18], (n, 1))
+    alt = rng.binomial(dp, rng.random((n, 3)))
+    options = InferenceOptions(engine="rust")
+    chunk, = iterative_dynamic_call(
+        positions, reference, alt, dp, samples,
+        learned_panel=q, base_source_ids=("train", "peer1"),
+        max_panel_haps=cap, reserve_base_haps=cap - 4,
+        target_sample_ids=("target",), inference_options=options,
+    )
+    xr, xs = prepare_panel_arrays(q, reference)
+    engine = ChunkInference(options, 4, 0.01, 0.05)
+    expected = engine.call_sample(alt[:, 0], dp[:, 0], xr, xs, compute_rho(positions))
+    first, second = chunk.rounds
+    np.testing.assert_array_equal(first.posterior[:, :, 0], expected)
+    audit, = second.selections
+    assert len(audit.indices) == cap and audit.owners.count(None) == cap - 4
+    assert audit.backend == ("beam-rust" if cap == 24 else "rust")
+    assert all("train" in source and "target" not in source for source in audit.sources)
+    assert "target" not in audit.owners
+    np.testing.assert_allclose(second.posterior.sum(axis=1), 1, atol=1e-5)
+
+
+def test_learned_only_base_and_target_training_source_rejection():
+    dp = np.full((3, 1), 4)
+    q = np.array([[0.1, 0.85], [0.6, 0.35], [0.25, 0.75]])
+    alt = dp // 2
+    positions = np.arange(3)
+    chunk, = iterative_dynamic_call(
+        positions, None, alt, dp, ("target",), learned_panel=q, iterations=1, base_source_ids=("train",),
+    )
+    expected = ChunkInference(InferenceOptions(), 4, 0.01, 0.05).call_sample(
+        alt[:, 0], dp[:, 0], q, q, compute_rho(positions),
+    )
+    np.testing.assert_array_equal(chunk.rounds[0].posterior[:, :, 0], expected)
+    with pytest.raises(ValueError, match="training sources overlap"):
+        list(iterative_dynamic_call(positions, None, alt, dp, ("target",), learned_panel=q, base_source_ids=("target",)))
 
 
 @pytest.mark.parametrize("h", [200, 1020])
