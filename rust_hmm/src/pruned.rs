@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use rayon::prelude::*;
 
-use crate::engine::{Fragment, ReadEm};
+use crate::engine::{CopyPrior, Fragment, ReadEm};
 
 const GUIDE_WIDTH: usize = 64;
 pub const FRAME_BUDGET: usize = 2_000_000;
@@ -343,6 +343,7 @@ struct State {
 struct SparseTransition {
     groups: StateMap,
     expanded: StateMap,
+    prior: Option<CopyPrior>,
 }
 
 impl SparseTransition {
@@ -407,14 +408,24 @@ impl SparseTransition {
                 self.expanded.entry(code).or_default();
             }
         }
-        out.extend(self.expanded.iter().map(|(&id, &mass)| State { id, mass: mass + jump, emission: 1.0 }));
+        if let Some(prior) = self.prior.as_ref().filter(|_| jump > 0.0) {
+            out.extend(self.expanded.iter().map(|(&id, &mass)| State {
+                id, mass: mass + switch * unif * prior.weight(codec.copies(id)), emission: 1.0,
+            }));
+        } else {
+            out.extend(self.expanded.iter().map(|(&id, &mass)| State { id, mass: mass + jump, emission: 1.0 }));
+        }
     }
 
     fn backward(
         &mut self, current: &Frame, next: &Frame, beta: &[f64], codec: &Codec, switch: f64, unif: f64, total: usize,
     ) -> Vec<f64> {
         let y: Vec<_> = next.states.iter().zip(beta).map(|(s, &b)| s.emission * b).collect();
-        let sum = y.iter().sum::<f64>();
+        let jump = if let Some(prior) = self.prior.as_ref().filter(|_| switch > 0.0 && unif > 0.0) {
+            unif * next.states.iter().zip(&y).map(|(state, &value)| value * prior.weight(codec.copies(state.id))).sum::<f64>()
+        } else {
+            unif * y.iter().sum::<f64>() / total as f64
+        };
         self.groups.clear();
         if switch > 0.0 && codec.haps > 1 && unif < 1.0 {
             for (state, &y) in next.states.iter().zip(&y) {
@@ -438,7 +449,7 @@ impl SparseTransition {
                     neighbor += self.groups.get(&r).copied().unwrap_or_default();
                 }) as f64;
                 let local = (neighbor - distinct * stay).max(0.0) / (distinct * (codec.haps - 1) as f64);
-                out.push((1.0 - switch) * stay + switch * ((1.0 - unif) * local + unif * sum / total as f64));
+                out.push((1.0 - switch) * stay + switch * ((1.0 - unif) * local + jump));
             }
         }
         normalize(&mut out);
@@ -616,15 +627,19 @@ struct RankedTransition {
     groups: RankedMasses,
     predicted: PredictedMasses,
     later_mass: RankedMasses,
+    prior: Option<Vec<f64>>,
 }
 
 impl RankedTransition {
-    fn new(codec: &Codec, total: usize) -> Self {
+    fn new(codec: &Codec, total: usize, prior: Option<CopyPrior>) -> Self {
+        let topology = topology(codec, total);
+        let prior = prior.map(|p| topology.codes.iter().map(|&code| p.weight(codec.copies(code))).collect());
         Self {
-            topology: topology(codec, total),
+            topology,
             groups: RankedMasses::new(num_states(codec.haps, codec.ploidy - 1)),
             predicted: PredictedMasses::new(total),
             later_mass: RankedMasses::new(total),
+            prior,
         }
     }
 
@@ -658,7 +673,14 @@ impl RankedTransition {
                 self.predicted.add(rank as usize, 0.0);
             }
         }
-        self.predicted.drain(jump, out);
+        if let Some(prior) = self.prior.as_ref().filter(|_| jump > 0.0) {
+            self.predicted.drain(0.0, out);
+            for state in out {
+                state.mass += switch * unif * prior[state.id as usize];
+            }
+        } else {
+            self.predicted.drain(jump, out);
+        }
     }
 
     fn backward(
@@ -670,7 +692,7 @@ impl RankedTransition {
         let mut sum = 0.0;
         for (state, &b) in next.states.iter().zip(beta) {
             let y = b * state.emission;
-            sum += y;
+            sum += self.prior.as_ref().map_or(y, |prior| y * prior[state.id as usize]);
             self.later_mass.add(state.id as usize, y);
             if unif < 1.0 {
                 for &i in graph.fibres(state.id as usize) {
@@ -678,7 +700,10 @@ impl RankedTransition {
                 }
             }
         }
-        let jump = switch * unif * sum / total as f64;
+        let mut jump = switch * unif * sum;
+        if self.prior.is_none() {
+            jump /= total as f64;
+        }
         let local = switch * (1.0 - unif) / (graph.haps - 1) as f64;
         let mut result = Vec::with_capacity(current.states.len());
         for state in &current.states {
@@ -698,11 +723,19 @@ enum Transition {
 }
 
 impl Transition {
-    fn new(codec: &Codec, total: usize) -> Self {
+    fn new(codec: &Codec, total: usize, prior: Option<CopyPrior>) -> Self {
         if codec.haps > 1 && total <= DENSE_INDEX_LIMIT {
-            Self::Ranked(RankedTransition::new(codec, total))
+            Self::Ranked(RankedTransition::new(codec, total, prior))
         } else {
-            Self::Sparse(SparseTransition::default())
+            Self::Sparse(SparseTransition { prior, ..Default::default() })
+        }
+    }
+
+    fn initial_mass(&self, codec: &Codec, id: u64, total: usize) -> f64 {
+        let uniform = 1.0 / total as f64;
+        match self {
+            Self::Ranked(dense) => dense.prior.as_ref().map_or(uniform, |prior| prior[id as usize]),
+            Self::Sparse(sparse) => sparse.prior.as_ref().map_or(uniform, |prior| prior.weight(codec.copies(id))),
         }
     }
 
@@ -971,6 +1004,7 @@ pub struct BeamInputs<'a> {
     pub likelihood: &'a [f64],
     pub rho: &'a [f32],
     pub read: Option<ReadEm<'a>>,
+    pub alpha_ibd: f64,
 }
 
 struct Beam<'a> {
@@ -1002,7 +1036,7 @@ impl Beam<'_> {
             );
         } else {
             candidates.extend(self.guides.initial.iter().map(|&code| State {
-                id: code, mass: 1.0 / self.total as f64, emission: 1.0,
+                id: code, mass: self.transition.initial_mass(&self.codec, code, self.total), emission: 1.0,
             }));
         }
         let examined = candidates.len();
@@ -1211,7 +1245,16 @@ pub fn run(
     let anchor_stride = opts.capacity;
     opts.capacity = opts.capacity.min(total);
     let mut guides = Guides::new(&codec, opts.capacity, total, input.panel, input.alt, input.depth, opts.unif);
-    let transition = Transition::new(&codec, total);
+    let prior = CopyPrior::new(codec.haps, codec.ploidy, input.alpha_ibd);
+    if prior.is_some() && total > opts.capacity {
+        let diagonal: Vec<_> = (0..codec.haps).map(|hap| codec.pack(&vec![hap; codec.ploidy])).collect();
+        for guide in std::iter::once(&mut guides.initial).chain(&mut guides.proposals) {
+            guide.extend_from_slice(&diagonal);
+            guide.sort_unstable();
+            guide.dedup();
+        }
+    }
+    let transition = Transition::new(&codec, total, prior);
     for code in guides.initial.iter_mut().chain(guides.proposals.iter_mut().flatten()) {
         *code = transition.id(*code);
     }
@@ -1387,7 +1430,7 @@ mod tests {
         let opts = BeamOptions { haps, ploidy, capacity, mass: 0.999, unif: 0.05, parallel: false, collect_em: true };
         let verify = |budget| {
             let inputs = BeamInputs {
-                alt: &alt, depth: &d, panel: &q, likelihood: &likelihood, rho: &rho, read: None,
+                alt: &alt, depth: &d, panel: &q, likelihood: &likelihood, rho: &rho, read: None, alpha_ibd: 0.0,
             };
             let mut codes = vec![0; 3 * capacity];
             let mut weights = vec![0.0; 3 * capacity];

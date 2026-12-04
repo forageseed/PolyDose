@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
-use crate::engine::{run_sample, Mode, Output, Panel, ReadEm, Reads};
+use crate::engine::{run_sample, CopyPrior, Mode, Output, Panel, ReadEm, Reads};
 use crate::pruned::{BeamInputs, BeamOptions};
 use crate::transition::Model;
 
@@ -22,6 +22,15 @@ unsafe fn input<'a, T>(ptr: *const T, size: usize) -> &'a [T] {
     } else {
         unsafe { std::slice::from_raw_parts(ptr, size) }
     }
+}
+
+unsafe fn read_errors<'a>(ptr: *const f32, size: usize) -> Option<&'a [f32]> {
+    if ptr.is_null() {
+        return None;
+    }
+    let errors = unsafe { input(ptr, size) };
+    assert!(errors.iter().all(|error| (0.0..=1.0).contains(error)));
+    Some(errors)
 }
 
 unsafe fn output<'a, T>(ptr: *mut T, size: usize) -> &'a mut [T] {
@@ -61,11 +70,12 @@ fn run_batch(
     mode: Mode<'_>,
     anchor_sites: &[usize],
     anchor_post: &mut [f32],
+    prior: Option<&[f32]>,
 ) -> Vec<Output> {
     with_threads(threads.min(batch), |parallel| {
         let panel = Panel::new(model, q, parallel);
         let run = |sample, out: &mut [f32]| {
-            run_sample(&panel, likelihood, rho, batch, sample, unif, mode, anchor_sites, out)
+            run_sample(&panel, likelihood, rho, batch, sample, unif, mode, anchor_sites, out, prior)
         };
         let stride = anchor_sites.len() * model.len();
         if stride == 0 {
@@ -91,6 +101,12 @@ fn validate_anchors(anchor_sites: &[usize], sites: usize) {
 #[no_mangle]
 pub extern "C" fn pd_hmm_abi_version() -> u32 {
     3
+}
+
+/// The additional symbols leave the original ABI 3 caller contract intact.
+#[no_mangle]
+pub extern "C" fn pd_hmm_priors_abi_version() -> u32 {
+    1
 }
 
 #[no_mangle]
@@ -138,6 +154,18 @@ pub unsafe extern "C" fn pd_hmm_site(
     anchors: usize,
     anchor_post: *mut f32,
 ) -> i32 {
+    unsafe { pd_hmm_site_with_priors(model, sites, batch, q, rho, likelihood, unif, threads, post,
+        anchor_sites, anchors, anchor_post, 0.0) }
+}
+
+/// # Safety
+/// Same pointer contract as pd_hmm_site.
+#[no_mangle]
+pub unsafe extern "C" fn pd_hmm_site_with_priors(
+    model: *const Model, sites: usize, batch: usize, q: *const f32, rho: *const f32,
+    likelihood: *const f32, unif: f32, threads: usize, post: *mut f32, anchor_sites: *const usize,
+    anchors: usize, anchor_post: *mut f32, alpha_ibd: f64,
+) -> i32 {
     caught(|| {
         let model = unsafe { &*model };
         let width = model.ploidy + 1;
@@ -148,7 +176,8 @@ pub unsafe extern "C" fn pd_hmm_site(
         let anchor_sites = unsafe { input(anchor_sites, anchors) };
         validate_anchors(anchor_sites, sites);
         let anchor_post = unsafe { output(anchor_post, batch * anchors * model.len()) };
-        let result = run_batch(model, q, likelihood, rho, batch, unif, threads, Mode::Site, anchor_sites, anchor_post);
+        let prior = CopyPrior::exact(model, alpha_ibd);
+        let result = run_batch(model, q, likelihood, rho, batch, unif, threads, Mode::Site, anchor_sites, anchor_post, prior.as_deref());
         for (sample, item) in result.into_iter().enumerate() {
             let Output::Post(sample_post) = item else { unreachable!() };
             for (i, value) in sample_post.into_iter().enumerate() {
@@ -176,6 +205,17 @@ pub unsafe extern "C" fn pd_hmm_em(
     num: *mut f64,
     den: *mut f64,
 ) -> i32 {
+    unsafe { pd_hmm_em_with_priors(model, sites, batch, q, rho, likelihood, alt, depth, unif, threads, num, den, 0.0) }
+}
+
+/// # Safety
+/// Same pointer contract as pd_hmm_em.
+#[no_mangle]
+pub unsafe extern "C" fn pd_hmm_em_with_priors(
+    model: *const Model, sites: usize, batch: usize, q: *const f32, rho: *const f32,
+    likelihood: *const f32, alt: *const f32, depth: *const f32, unif: f32, threads: usize,
+    num: *mut f64, den: *mut f64, alpha_ibd: f64,
+) -> i32 {
     caught(|| {
         let model = unsafe { &*model };
         let cells = sites * model.haps;
@@ -188,7 +228,8 @@ pub unsafe extern "C" fn pd_hmm_em(
         let den = unsafe { output(den, cells) };
         num.fill(0.0);
         den.fill(0.0);
-        let result = run_batch(model, q, likelihood, rho, batch, unif, threads, Mode::Em { alt, depth }, &[], &mut []);
+        let prior = CopyPrior::exact(model, alpha_ibd);
+        let result = run_batch(model, q, likelihood, rho, batch, unif, threads, Mode::Em { alt, depth }, &[], &mut [], prior.as_deref());
         for item in result {
             let Output::Em(stat) = item else { unreachable!() };
             for ((n, d), [added_num, added_den]) in num.iter_mut().zip(den.iter_mut()).zip(stat) {
@@ -221,6 +262,19 @@ pub unsafe extern "C" fn pd_hmm_reads(
     anchors: usize,
     anchor_post: *mut f32,
 ) -> i32 {
+    unsafe { pd_hmm_reads_with_priors(model, sites, observations, obs_frag, obs_site, obs_allele,
+        xr, xs, rho, likelihood, read_err, unif, post, anchor_sites, anchors, anchor_post, 0.0, std::ptr::null()) }
+}
+
+/// # Safety
+/// Same as pd_hmm_reads. A non-null errors pointer addresses observations f32 cells.
+#[no_mangle]
+pub unsafe extern "C" fn pd_hmm_reads_with_priors(
+    model: *const Model, sites: usize, observations: usize, obs_frag: *const u64, obs_site: *const u64,
+    obs_allele: *const u8, xr: *const f32, xs: *const f32, rho: *const f32, likelihood: *const f32,
+    read_err: f32, unif: f32, post: *mut f32, anchor_sites: *const usize, anchors: usize,
+    anchor_post: *mut f32, alpha_ibd: f64, errors: *const f32,
+) -> i32 {
     caught(|| {
         let model = unsafe { &*model };
         let cells = sites * model.haps;
@@ -232,14 +286,16 @@ pub unsafe extern "C" fn pd_hmm_reads(
         let obs_frag = unsafe { input(obs_frag, observations) };
         let obs_site = unsafe { input(obs_site, observations) };
         let obs_allele = unsafe { input(obs_allele, observations) };
+        let errors = unsafe { read_errors(errors, observations) };
         let post = unsafe { output(post, out_cells) };
         let anchor_sites = unsafe { input(anchor_sites, anchors) };
         validate_anchors(anchor_sites, sites);
         let anchor_post = unsafe { output(anchor_post, anchors * model.len()) };
         let panel = Panel::new(model, xs, false);
-        let reads = Reads::new(model.haps, xr, obs_frag, obs_site, obs_allele, read_err);
+        let reads = Reads::new(model.haps, xr, obs_frag, obs_site, obs_allele, read_err, errors);
+        let prior = CopyPrior::exact(model, alpha_ibd);
         let Output::Post(sample_post) = run_sample(
-            &panel, likelihood, rho, 1, 0, unif, Mode::Read(&reads), anchor_sites, anchor_post,
+            &panel, likelihood, rho, 1, 0, unif, Mode::Read(&reads), anchor_sites, anchor_post, prior.as_deref(),
         ) else { unreachable!() };
         post.copy_from_slice(&sample_post);
     })
@@ -267,6 +323,18 @@ pub unsafe extern "C" fn pd_hmm_em_reads(
     num: *mut f64,
     den: *mut f64,
 ) -> i32 {
+    unsafe { pd_hmm_em_reads_with_priors(model, sites, observations, obs_frag, obs_site, obs_allele,
+        q, rho, read_err, unif, num, den, 0.0, std::ptr::null()) }
+}
+
+/// # Safety
+/// Same as pd_hmm_em_reads. A non-null errors pointer addresses observations f32 cells.
+#[no_mangle]
+pub unsafe extern "C" fn pd_hmm_em_reads_with_priors(
+    model: *const Model, sites: usize, observations: usize, obs_frag: *const u64, obs_site: *const u64,
+    obs_allele: *const u8, q: *const f32, rho: *const f32, read_err: f32, unif: f32,
+    num: *mut f64, den: *mut f64, alpha_ibd: f64, errors: *const f32,
+) -> i32 {
     caught(|| {
         let model = unsafe { &*model };
         let cells = sites * model.haps;
@@ -275,12 +343,14 @@ pub unsafe extern "C" fn pd_hmm_em_reads(
         let obs_frag = unsafe { input(obs_frag, observations) };
         let obs_site = unsafe { input(obs_site, observations) };
         let obs_allele = unsafe { input(obs_allele, observations) };
+        let errors = unsafe { read_errors(errors, observations) };
         let num = unsafe { output(num, cells) };
         let den = unsafe { output(den, cells) };
         let panel = Panel::new(model, q, false);
-        let reads = Reads::new(model.haps, q, obs_frag, obs_site, obs_allele, read_err);
-        let mode = Mode::ReadEm(ReadEm { reads: &reads, sites: obs_site, alleles: obs_allele, read_err });
-        let Output::Em(stats) = run_sample(&panel, &[], rho, 1, 0, unif, mode, &[], &mut [])
+        let reads = Reads::new(model.haps, q, obs_frag, obs_site, obs_allele, read_err, errors);
+        let mode = Mode::ReadEm(ReadEm { reads: &reads, sites: obs_site, alleles: obs_allele, read_err, errors });
+        let prior = CopyPrior::exact(model, alpha_ibd);
+        let Output::Em(stats) = run_sample(&panel, &[], rho, 1, 0, unif, mode, &[], &mut [], prior.as_deref())
             else { unreachable!() };
         for ((num, den), [alt, total]) in num.iter_mut().zip(den.iter_mut()).zip(stats) {
             *num = alt;
@@ -311,8 +381,27 @@ pub unsafe extern "C" fn pd_hmm_pruned(
     anchors: usize, anchor_sites: *const usize, anchor_codes: *mut u64,
     anchor_weights: *mut f64, anchor_sizes: *mut usize, stats: *mut f64,
 ) -> i32 {
+    unsafe { pd_hmm_pruned_with_priors(sites, haps, ploidy, batch, capacity, mass, unif, threads, alt,
+        depth, xs, rho, likelihood, read_modes, xr, read_err, observations, offsets, obs_frag, obs_site,
+        obs_allele, post, collect_em, num, den, anchors, anchor_sites, anchor_codes, anchor_weights,
+        anchor_sizes, stats, 0.0, std::ptr::null()) }
+}
+
+/// # Safety
+/// Same as pd_hmm_pruned. A non-null errors pointer addresses observations f32 cells.
+#[no_mangle]
+pub unsafe extern "C" fn pd_hmm_pruned_with_priors(
+    sites: usize, haps: usize, ploidy: usize, batch: usize, capacity: usize, mass: f64, unif: f64,
+    threads: usize, alt: *const f64, depth: *const f64, xs: *const f32, rho: *const f32,
+    likelihood: *const f64, read_modes: *const u8, xr: *const f32, read_err: f32,
+    observations: usize, offsets: *const usize, obs_frag: *const u64, obs_site: *const u64,
+    obs_allele: *const u8, post: *mut f32, collect_em: u8, num: *mut f64, den: *mut f64,
+    anchors: usize, anchor_sites: *const usize, anchor_codes: *mut u64,
+    anchor_weights: *mut f64, anchor_sizes: *mut usize, stats: *mut f64, alpha_ibd: f64, errors: *const f32,
+) -> i32 {
     caught(|| {
         assert!(haps > 0 && ploidy > 0 && capacity > 0 && mass > 0.0 && mass <= 1.0);
+        assert!((0.0..1.0).contains(&alpha_ibd));
         let cells = sites * haps;
         let out_cells = sites * (ploidy + 1);
         let alt = unsafe { input(alt, batch * sites) };
@@ -328,6 +417,7 @@ pub unsafe extern "C" fn pd_hmm_pruned(
         let obs_frag = unsafe { input(obs_frag, observations) };
         let obs_site = unsafe { input(obs_site, observations) };
         let obs_allele = unsafe { input(obs_allele, observations) };
+        let errors = unsafe { read_errors(errors, observations) };
         let post = unsafe { output(post, batch * out_cells) };
         let collect_em = collect_em != 0;
         let n_em = if collect_em { batch * cells } else { 0 };
@@ -343,14 +433,15 @@ pub unsafe extern "C" fn pd_hmm_pruned(
         let execute = |sample: usize, parallel: bool| {
             let indices = offsets[sample]..offsets[sample + 1];
             let (frag, loc, allele) = (
-                &obs_frag[indices.clone()], &obs_site[indices.clone()], &obs_allele[indices],
+                &obs_frag[indices.clone()], &obs_site[indices.clone()], &obs_allele[indices.clone()],
             );
-            let reads = (read_modes[sample] != 0).then(|| Reads::new(haps, xr, frag, loc, allele, read_err));
-            let read = reads.as_ref().map(|reads| ReadEm { reads, sites: loc, alleles: allele, read_err });
+            let errors = errors.map(|e| &e[indices]);
+            let reads = (read_modes[sample] != 0).then(|| Reads::new(haps, xr, frag, loc, allele, read_err, errors));
+            let read = reads.as_ref().map(|reads| ReadEm { reads, sites: loc, alleles: allele, read_err, errors });
             let opts = BeamOptions { haps, ploidy, capacity, mass, unif, parallel, collect_em };
             let inputs = BeamInputs {
                 alt: &alt[sample * sites..][..sites], depth: &depth[sample * sites..][..sites], panel,
-                likelihood: &likelihood[sample * out_cells..][..out_cells], rho, read,
+                likelihood: &likelihood[sample * out_cells..][..out_cells], rho, read, alpha_ibd,
             };
             let mut codes = vec![0; stride];
             let mut weights = vec![0.0; stride];

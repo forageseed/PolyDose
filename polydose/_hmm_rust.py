@@ -14,6 +14,7 @@ import numpy as np
 from .hmm import (
     DEFAULT_READ_ERR, DEFAULT_SEQ_ERR, DEFAULT_UNIF, _dosage_freq_logs, num_states, prepare_observations,
 )
+from .model_priors import _validate_alpha, phred_to_error
 
 _ABI = 3
 _PTR = ctypes.c_void_p
@@ -56,6 +57,19 @@ def _configure(lib: ctypes.CDLL) -> ctypes.CDLL:
             _PTR, _BYTE, _PTR, _PTR, _SIZE, _PTR, _PTR, _PTR, _PTR, _PTR,
         ]
         lib.pd_hmm_pruned.restype = ctypes.c_int
+    priors = getattr(lib, "pd_hmm_priors_abi_version", None)
+    lib._priors_supported = False
+    if abi >= 3 and priors is not None:
+        priors.argtypes = []
+        priors.restype = ctypes.c_uint32
+        if priors() == 1:
+            for name in ("site", "em", "reads", "em_reads", "pruned"):
+                legacy = getattr(lib, f"pd_hmm_{name}")
+                method = getattr(lib, f"pd_hmm_{name}_with_priors")
+                extra = [_DOUBLE] if name in {"site", "em"} else [_DOUBLE, _PTR]
+                method.argtypes = [*legacy.argtypes, *extra]
+                method.restype = ctypes.c_int
+            lib._priors_supported = True
     return lib
 
 
@@ -109,6 +123,14 @@ def rust_abi_version() -> int | None:
         return None
 
 
+def rust_priors_available() -> bool:
+    """Whether the loaded native library exports the optional model interface."""
+    try:
+        return _load_library(os.getenv("POLYDOSE_HMM_LIB"))._priors_supported
+    except OSError:
+        return False
+
+
 def _array(value: np.ndarray, shape: tuple[int, ...], name: str, dtype=np.float32) -> np.ndarray:
     result = np.require(value, dtype=dtype, requirements=("C", "A"))
     if result.shape != shape:
@@ -132,6 +154,16 @@ def _probability(value: float, name: str) -> float:
 
 def _ptr(array: np.ndarray) -> int:
     return array.ctypes.data
+
+
+def _native_call(lib, name, args, alpha_ibd, errors=None):
+    alpha = _validate_alpha(alpha_ibd)
+    if not alpha and errors is None:
+        return getattr(lib, f"pd_hmm_{name}")(*args)
+    if not lib._priors_supported:
+        raise RuntimeError("Base qualities and alpha_ibd require a Rust HMM built with the model-priors interface")
+    extra = (alpha,) if name in {"site", "em"} else (alpha, None if errors is None else _ptr(errors))
+    return getattr(lib, f"pd_hmm_{name}_with_priors")(*args, *extra)
 
 
 def _counts(alt: np.ndarray, depth: np.ndarray, dim: int) -> tuple[np.ndarray, np.ndarray]:
@@ -226,6 +258,7 @@ class RustHMM:
         likelihoods: np.ndarray | None = None,
         threads: int = 1,
         anchor_sites: Sequence[int] | np.ndarray | None = None,
+        alpha_ibd: float | None = None,
     ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
         """Return dosage posteriors, plus (samples, anchors, states) when requested."""
         a, d = _counts(alt, depth, 2)
@@ -238,10 +271,10 @@ class RustHMM:
         if anchor_sites is not None:
             anchors, smoothed, restore = self._anchor_buffers(anchor_sites, sites, batch)
             args = (_ptr(anchors), len(anchors), _ptr(smoothed))
-        _checked(self._lib.pd_hmm_site(
+        _checked(_native_call(self._lib, "site", (
             self._handle, sites, batch, _ptr(q), _ptr(switching), _ptr(likelihood),
             _probability(unif, "unif"), max(1, int(threads)), _ptr(out), *args,
-        ), "site calling")
+        ), alpha_ibd), "site calling")
         if anchor_sites is not None:
             return out, smoothed if restore is None else smoothed[:, restore, :]
         return out
@@ -257,6 +290,7 @@ class RustHMM:
         unif: float = DEFAULT_UNIF,
         likelihoods: np.ndarray | None = None,
         threads: int = 1,
+        alpha_ibd: float | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return the assigned alt counts and total counts for each panel entry."""
         a, d = _counts(alt, depth, 2)
@@ -266,10 +300,10 @@ class RustHMM:
         likelihood = _likelihood(a, d, self._ploidy, seq_err, likelihoods)
         num = np.empty((sites, self._haps), dtype=np.float64)
         den = np.empty_like(num)
-        _checked(self._lib.pd_hmm_em(
+        _checked(_native_call(self._lib, "em", (
             self._handle, sites, batch, _ptr(panel), _ptr(switching), _ptr(likelihood),
             _ptr(a), _ptr(d), _probability(unif, "unif"), max(1, int(threads)), _ptr(num), _ptr(den),
-        ), "EM batch")
+        ), alpha_ibd), "EM batch")
         return num, den
 
     def call_reads(
@@ -288,6 +322,8 @@ class RustHMM:
         unif: float = DEFAULT_UNIF,
         likelihoods: np.ndarray | None = None,
         anchor_sites: Sequence[int] | np.ndarray | None = None,
+        qual: np.ndarray | None = None,
+        alpha_ibd: float | None = None,
     ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
         """Return dosage posteriors, plus (anchors, states) when requested."""
         a, d = _counts(alt, depth, 1)
@@ -295,7 +331,9 @@ class RustHMM:
         x_read = _probability_array(xr, (sites, self._haps), "xr")
         x_site = _probability_array(xs, (sites, self._haps), "xs")
         switching = _probability_array(rho, (sites,), "rho")
-        frag, loc, allele = prepare_observations(obs_frag, obs_site_local, obs_allele, sites)
+        obs = prepare_observations(obs_frag, obs_site_local, obs_allele, sites, qual=qual)
+        frag, loc, allele = obs[:3]
+        errors = phred_to_error(obs[3]).astype(np.float32) if qual is not None else None
         given = None
         if likelihoods is not None:
             likelihoods = np.asarray(likelihoods)
@@ -308,11 +346,11 @@ class RustHMM:
         if anchor_sites is not None:
             anchors, smoothed, restore = self._anchor_buffers(anchor_sites, sites, 1)
             args = (_ptr(anchors), len(anchors), _ptr(smoothed))
-        _checked(self._lib.pd_hmm_reads(
+        _checked(_native_call(self._lib, "reads", (
             self._handle, sites, frag.size, _ptr(frag), _ptr(loc), _ptr(allele), _ptr(x_read),
             _ptr(x_site), _ptr(switching), _ptr(likelihood), _probability(read_err, "read_err"),
             _probability(unif, "unif"), _ptr(out), *args,
-        ), "fragment calling")
+        ), alpha_ibd, errors), "fragment calling")
         if anchor_sites is not None:
             return out, smoothed[0] if restore is None else smoothed[0, restore, :]
         return out
@@ -327,6 +365,8 @@ class RustHMM:
         *,
         read_err: float = DEFAULT_READ_ERR,
         unif: float = DEFAULT_UNIF,
+        qual: np.ndarray | None = None,
+        alpha_ibd: float | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return expected ALT and total counts from latent fragment origins and alleles."""
         if self._lib.pd_hmm_abi_version() < 3:
@@ -337,13 +377,15 @@ class RustHMM:
         sites = len(switching)
         panel = _probability_array(q, (sites, self._haps), "q")
         switching = _probability_array(switching, (sites,), "rho")
-        frag, loc, allele = prepare_observations(obs_frag, obs_site_local, obs_allele, sites)
+        obs = prepare_observations(obs_frag, obs_site_local, obs_allele, sites, qual=qual)
+        frag, loc, allele = obs[:3]
+        errors = phred_to_error(obs[3]).astype(np.float32) if qual is not None else None
         num = np.empty(panel.shape, dtype=np.float64)
         den = np.empty_like(num)
-        _checked(self._lib.pd_hmm_em_reads(
+        _checked(_native_call(self._lib, "em_reads", (
             self._handle, sites, frag.size, _ptr(frag), _ptr(loc), _ptr(allele), _ptr(panel), _ptr(switching),
             _probability(read_err, "read_err"), _probability(unif, "unif"), _ptr(num), _ptr(den),
-        ), "fragment EM")
+        ), alpha_ibd, errors), "fragment EM")
         return num, den
 
 
@@ -366,11 +408,13 @@ def call_rust_beam(
     stats: dict | Sequence[dict] | None = None,
     state_posteriors: dict | Sequence[dict] | None = None,
     collect_em: bool = False,
+    qual: np.ndarray | Sequence[np.ndarray | None] | None = None,
+    alpha_ibd: float | None = None,
 ) -> np.ndarray | tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return active-state posteriors for counts of shape [S] or [S,B].
 
     In a batch, provide a sequence of fragment observations (or None) and
-    optional stat and SV mappings in sample order. All SV mappings request
+    optional quality arrays, stat and SV mappings in sample order. All SV mappings request
     the same local positions. Rayon schedules independent samples. EM
     sufficient statistics are summed across samples.
     """
@@ -415,9 +459,15 @@ def call_rust_beam(
     observations = [obs] if single else ([None] * batch if obs is None else obs)
     if len(observations) != batch:
         raise ValueError("Expected one observation tuple per sample")
+    qualities = [qual] if single else ([None] * batch if qual is None else qual)
+    if len(qualities) != batch:
+        raise ValueError("Expected one quality array or None per sample")
+    if any(row is None and quality is not None for row, quality in zip(observations, qualities)):
+        raise ValueError("qual requires fragment observations")
     xr = _probability_array(panel if xr is None else xr, (sites, haps), "xr")
     read_modes = np.asarray([int(row is not None) for row in observations], dtype=np.uint8)
-    prepared = [prepare_observations(*row, sites) if row is not None else None for row in observations]
+    prepared = [prepare_observations(*row, sites, qual=quality) if row is not None else None
+                for row, quality in zip(observations, qualities)]
     lengths = [0 if row is None else len(row[0]) for row in prepared]
     offsets = np.cumsum([0, *lengths], dtype=np.uintp)
     active = [row for row in prepared if row is not None]
@@ -425,6 +475,12 @@ def call_rust_beam(
     for j, dtype in enumerate((np.uint64, np.uint64, np.uint8)):
         observations.append(np.concatenate([row[j] for row in active]) if active else np.empty(0, dtype=dtype))
     frag, loc, allele = observations
+    errors = None
+    if any(len(row) == 4 for row in active):
+        errors = np.concatenate([
+            phred_to_error(row[3]).astype(np.float32) if len(row) == 4 else np.full(len(row[0]), read_err, dtype=np.float32)
+            for row in active
+        ])
 
     anchors = np.empty(0, dtype=np.uintp)
     mappings = [state_posteriors] if single else state_posteriors
@@ -451,12 +507,12 @@ def call_rust_beam(
         num = np.empty((batch, *panel.shape), dtype=np.float64)
         den = np.empty_like(num)
         em = (1, _ptr(num), _ptr(den))
-    _checked(lib.pd_hmm_pruned(
+    _checked(_native_call(lib, "pruned", (
         sites, haps, ploidy, batch, capacity, beam_mass, _probability(unif, "unif"), max(1, int(threads)),
         _ptr(a), _ptr(d), _ptr(panel), _ptr(switching), _ptr(like), _ptr(read_modes), _ptr(xr),
         _probability(read_err, "read_err"), len(frag), _ptr(offsets), _ptr(frag), _ptr(loc), _ptr(allele),
         _ptr(posterior), *em, len(anchors), _ptr(anchors), _ptr(codes), _ptr(weights), _ptr(sizes), _ptr(raw_stats),
-    ), "beam inference")
+    ), alpha_ibd, errors), "beam inference")
     if len(anchors):
         bits = max(1, (haps - 1).bit_length())
         shifts = np.arange(ploidy, dtype=np.uint64) * bits
