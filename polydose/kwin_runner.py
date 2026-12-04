@@ -234,6 +234,43 @@ def _save_npz_atomic(path: Path, **arrays: np.ndarray) -> None:
     os.replace(tmp, path)
 
 
+def _read_observation_tsv(path: Path, *, require_quality: bool = False) -> dict[str, np.ndarray]:
+    """Load the existing three columns and an optional fourth Phred column."""
+    frags, sites, alleles, qualities = [], [], [], []
+    width = None
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rt", encoding="utf-8") as source:
+        for line in source:
+            fields = line.rstrip("\r\n").split("\t")
+            if width is None:
+                width = len(fields)
+            if len(fields) != width or width not in (3, 4):
+                raise ValueError(f"{path}: expected consistent fragment, site, allele and optional Phred columns")
+            frags.append(int(fields[0], 16))
+            sites.append(int(fields[1]))
+            alleles.append(int(fields[2]))
+            if width == 4:
+                qualities.append(float(fields[3]))
+    if require_quality and width == 3:
+        raise ValueError("kwin did not emit Phred scores. Rebuild kwin or drop --base-qualities.")
+    arrays = {
+        "frag": np.asarray(frags, dtype=np.uint64),
+        "site": np.asarray(sites, dtype=np.uint32),
+        "allele": np.asarray(alleles, dtype=np.uint8),
+    }
+    if width == 4 or require_quality:
+        quality = np.asarray(qualities, dtype=np.float32)
+        if np.any(~np.isfinite(quality) | (quality < 0)):
+            raise ValueError(f"{path}: Phred scores must be finite and nonnegative")
+        arrays["qual"] = quality
+    return arrays
+
+
+def obs_has_quality(path: str | Path) -> bool:
+    with np.load(path) as observations:
+        return "qual" in observations.files
+
+
 def _scan_sample_fastq_impl(
     sample: str,
     fq_paths: Sequence[str | Path],
@@ -254,6 +291,8 @@ def _scan_sample_fastq_impl(
     group_hits: int = 2,
     keep_obs: bool = True,
     force: bool = False,
+    *,
+    capture_base_quality: bool = False,
 ) -> tuple[Path, Path | None, dict[str, object]]:
     """Run `kwin` on one sample's FASTQ files and return paths plus QC/timing stats."""
     t0 = time.perf_counter()
@@ -261,7 +300,10 @@ def _scan_sample_fastq_impl(
     cdir.mkdir(parents=True, exist_ok=True)
     counts_npz, obs_npz, done_marker = sample_cache_paths(cdir, sample)
 
-    if not force and done_marker.is_file() and counts_npz.is_file() and (not keep_obs or obs_npz.is_file()):
+    obs_ready = not keep_obs or (
+        obs_npz.is_file() and (not capture_base_quality or obs_has_quality(obs_npz))
+    )
+    if not force and done_marker.is_file() and counts_npz.is_file() and obs_ready:
         with np.load(counts_npz) as cd:
             depth = cd["ref"].astype(np.float64) + cd["alt"].astype(np.float64)
         obs_cnt = 0
@@ -301,11 +343,14 @@ def _scan_sample_fastq_impl(
         env.pop("KWIN_DECOY_CACHE", None)
 
     tmp_obs_tsv: Path | None = None
+    env.pop("KWIN_READS_QUAL", None)
     if keep_obs:
         fd, tmp_name = tempfile.mkstemp(prefix=f"{sample}_", suffix=".obs.tsv", dir=str(cdir))
         os.close(fd)
         tmp_obs_tsv = Path(tmp_name)
         env["KWIN_READS"] = str(tmp_obs_tsv)
+        if capture_base_quality:
+            env["KWIN_READS_QUAL"] = "1"
     else:
         env.pop("KWIN_READS", None)
 
@@ -373,25 +418,13 @@ def _scan_sample_fastq_impl(
         if stderr_txt.strip():
             logger.debug("[count] kwin stderr (%s):\n%s", sample, stderr_txt.strip())
 
+        observations = None if tmp_obs_tsv is None else _read_observation_tsv(
+            tmp_obs_tsv, require_quality=capture_base_quality,
+        )
         _save_npz_atomic(counts_npz, ref=ref_arr, alt=alt_arr)
-
-        if keep_obs and tmp_obs_tsv is not None:
-            frags: list[int] = []
-            site_idxs: list[int] = []
-            alleles: list[int] = []
-            with open(tmp_obs_tsv, "r", encoding="utf-8") as fh:
-                for line in fh:
-                    h_s, si_s, a_s = line.rstrip("\r\n").split("\t")
-                    frags.append(int(h_s, 16))
-                    site_idxs.append(int(si_s))
-                    alleles.append(int(a_s))
-            obs_cnt = len(site_idxs)
-            _save_npz_atomic(
-                obs_npz,
-                frag=np.asarray(frags, dtype=np.uint64),
-                site=np.asarray(site_idxs, dtype=np.uint32),
-                allele=np.asarray(alleles, dtype=np.uint8),
-            )
+        if observations is not None:
+            obs_cnt = len(observations["site"])
+            _save_npz_atomic(obs_npz, **observations)
 
         done_tmp = done_marker.with_suffix(".done.tmp")
         done_tmp.write_text(f"sites={len(sites)}\n", encoding="utf-8")
@@ -553,22 +586,7 @@ def import_counts_file(
             out_obs = osrc
         else:
             if force or not obs_npz.is_file():
-                frags: list[int] = []
-                site_idxs: list[int] = []
-                alleles: list[int] = []
-                op = gzip.open if str(osrc).endswith(".gz") else open
-                with op(osrc, "rt", encoding="utf-8") as fh:
-                    for line in fh:
-                        h_s, si_s, a_s = line.rstrip("\r\n").split("\t")
-                        frags.append(int(h_s, 16))
-                        site_idxs.append(int(si_s))
-                        alleles.append(int(a_s))
-                _save_npz_atomic(
-                    obs_npz,
-                    frag=np.asarray(frags, dtype=np.uint64),
-                    site=np.asarray(site_idxs, dtype=np.uint32),
-                    allele=np.asarray(alleles, dtype=np.uint8),
-                )
+                _save_npz_atomic(obs_npz, **_read_observation_tsv(osrc))
             out_obs = obs_npz
 
     if out_counts == counts_npz and not done_marker.is_file():
@@ -596,6 +614,8 @@ def scan_cohort_fastq(
     group_hits: int = 2,
     keep_obs: bool = True,
     force: bool = False,
+    *,
+    capture_base_quality: bool = False,
 ) -> dict[str, tuple[Path, Path | None]]:
     """Run kwin over a cohort of FASTQ samples with bounded parallel workers."""
     t0 = time.perf_counter()
@@ -637,6 +657,7 @@ def scan_cohort_fastq(
                 group_hits=group_hits,
                 keep_obs=keep_obs,
                 force=force,
+                capture_base_quality=capture_base_quality,
             ): name
             for name, fqs in samples
         }

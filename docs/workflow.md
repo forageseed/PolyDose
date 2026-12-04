@@ -134,6 +134,52 @@ polydose call --sites panel.sites.tsv --panel panel.panel.tsv --samplesheet samp
 
 With a Rust ABI 3 library, `--hmm-engine auto` or `--hmm-engine rust` supports native beam inference for large local state spaces, including 6× and 8× analysis. The beam can use fragments, external count likelihoods and SV anchors. `learn` and `run` use fragment-level EM when cached observations link SNPs within a window. `--read-err` sets the fragment mismatch rate for EM and calling. Windows with only count evidence use site-level EM.
 
+### Cohort QC and soft depth protection
+
+`polydose qc --vcf` annotates an existing cohort VCF and writes `qc_summary.tsv`
+and `qc_summary.txt`. Use `--summary-dir` to choose their directory. PolyDose
+reads ploidy from the input header unless you supply `--ploidy`. The default
+`--min-dr2` is 0.50.
+
+`call` and `run` can annotate the published VCF directly with `--cohort-qc`
+and `--qc-summary-dir`. On `.vcf.gz` output, a BGZF file and tabix index are
+generated when both tools are installed.
+
+~~~bash
+polydose qc --vcf calls.vcf.gz --out audited.vcf.gz --summary-dir qc --min-dr2 0.7
+polydose call --sites sites.tsv --samplesheet samples.tsv --cache-dir cache \
+  --panel panel.tsv --soft-depth --cohort-qc --qc-summary-dir qc --out guarded.vcf.gz
+~~~
+
+`--soft-depth` caps high-depth evidence relative to each sample's covered-site
+median. Cohort repeat sites receive the additional `--collapsed-weight`
+multiplier, which defaults to 0.25 and can be set to 0 to mask those sites.
+The HMM uses fractional counts and deterministically thinned fragment
+observations. VCF `AD` and `DP` retain the original counts. Choose one of
+`--soft-depth` and `--max-depth-ratio`. QC annotation can be requested
+independently of either guard.
+
+### Recombination, copy priors and base qualities
+
+`learn`, `call` and `run` accept one recombination option. Use `--lam` for a
+fixed per-base rate, `--genetic-map` for a `chrom pos cM` TSV with at least two
+map positions per chromosome with multiple target SNPs, or `--local-lam` to estimate relative
+rates from panel LD. PolyDose estimates local rates before cutting HMM
+windows. A supplied reference panel is the LD source when available.
+
+`--alpha-ibd` sets a copy-sharing prior weight in `[0, 1)`. The default is the
+uniform multiset prior. `--estimate-alpha-ibd` fits a weight for each sample
+using dosage posteriors at spaced, covered SNPs in a small count-only pilot.
+Use either the fixed or the estimated weight. The summary JSON records
+effective weights when a nonzero fixed or a per-sample fitted prior is used.
+
+Use `--base-qualities` when counting FASTQ inputs to store the optional
+`qual` column in `.obs.npz`. Calling and EM use those Phred values when
+present. Existing three-column caches use the scalar `--read-err`. Native
+quality-aware emissions and copy-state priors use Rust ABI 3 with priors
+extension version 1. Soft depth settings, the recombination profile, the
+copy prior and observation cache contents are checked on call resume.
+
 ## Logging and telemetry
 
 All CLI subcommands accept `--log-level {DEBUG,INFO,WARNING,ERROR}`, `-v`/`--verbose`, `-q`/`--quiet`, and `--log-file PATH` (e.g. `run_log.txt`, placed either before or after the subcommand) to emit timestamped plain-text progress lines with chunk/sample ETA, stage timing, and RSS telemetry. `build-panel`, `count`, `learn`, `call`, and `run` accept `--summary-txt PATH` and `--summary-json PATH`. `discover` accepts `--summary-txt PATH`.

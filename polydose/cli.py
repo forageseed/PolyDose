@@ -15,6 +15,7 @@ from ._hmm_rust import rust_abi_version, rust_available, rust_library_path
 from ._inference import DEFAULT_BEAM_MASS, DEFAULT_BEAM_STATES, InferenceOptions
 from .build_panel import build_panel_from_assemblies, build_panel_from_pafs
 from .cohort import SampleSpec, fit_cohort_panel, joint_call_cohort, parse_samplesheet, prepare_sample_caches
+from .cohort_qc import CohortQCThresholds, annotate_cohort_vcf_qc
 from .discover import discover_sites_from_cohort, discover_sites_from_vcf
 from .emission import EmissionParams
 from .hmm import DEFAULT_LAM, DEFAULT_READ_ERR, DEFAULT_SEQ_ERR, DEFAULT_THETA, DEFAULT_UNIF
@@ -87,7 +88,16 @@ def _add_kwin_args(ap: argparse.ArgumentParser) -> None:
 
 def _add_hmm_args(ap: argparse.ArgumentParser, *, can_estimate_copy_mismatch: bool = False) -> None:
     ap.add_argument("--ploidy", type=int, default=4, help="Ploidy level P (default: 4)")
-    ap.add_argument("--lam", type=float, default=DEFAULT_LAM, help=f"Recombination switch rate / bp (default: {DEFAULT_LAM})")
+    recombination = ap.add_mutually_exclusive_group()
+    recombination.add_argument("--lam", type=float, default=DEFAULT_LAM,
+                               help=f"Recombination switch rate / bp (default: {DEFAULT_LAM})")
+    recombination.add_argument("--genetic-map", type=Path, help="Use an anchored chrom/pos/cM TSV for recombination")
+    recombination.add_argument("--local-lam", action="store_true", help="Estimate relative local rates from panel LD")
+    copy_prior = ap.add_mutually_exclusive_group()
+    copy_prior.add_argument("--alpha-ibd", type=float, help="Fixed copy-sharing prior weight in [0, 1)")
+    copy_prior.add_argument("--estimate-alpha-ibd", action="store_true",
+                            help="Fit a copy-sharing prior for each sample from a count-only pilot")
+    ap.add_argument("--base-qualities", action="store_true", help="Capture Phred scores when counting FASTQ fragments")
     ap.add_argument("--theta", type=float, default=DEFAULT_THETA, help=f"Panel copy mismatch rate (default: {DEFAULT_THETA})")
     ap.add_argument("--read-err", type=float, default=DEFAULT_READ_ERR, help=f"Fragment read mismatch rate (default: {DEFAULT_READ_ERR})")
     ap.add_argument("--seq-err", type=float, default=DEFAULT_SEQ_ERR, help=f"Site sequencing error rate (default: {DEFAULT_SEQ_ERR})")
@@ -112,11 +122,35 @@ def _add_hmm_args(ap: argparse.ArgumentParser, *, can_estimate_copy_mismatch: bo
                     help="ALT odds multiplier (<1 favors REF; default: 1)")
     ap.add_argument("--estimate-emission", action="store_true",
                     help="Estimate count emission parameters from held-out cohort SNPs")
-    ap.add_argument("--max-depth-ratio", type=float,
-                    help="Cap effective depth at this multiple of each sample's covered-site median")
+    depth_guard = ap.add_mutually_exclusive_group()
+    depth_guard.add_argument("--max-depth-ratio", type=float,
+                             help="Cap effective depth at this multiple of each sample's covered-site median")
     if can_estimate_copy_mismatch:
+        depth_guard.add_argument("--soft-depth", action="store_true",
+                                 help="Downweight high-depth observations and cohort repeat sites")
         ap.add_argument("--estimate-copy-mismatch", action="store_true",
                         help="Estimate panel copy mismatch from held-out SNP counts during calling")
+
+
+def _add_call_qc_args(ap: argparse.ArgumentParser) -> None:
+    ap.add_argument("--cohort-qc", action="store_true", help="Annotate the final VCF with cohort QC metrics")
+    ap.add_argument("--qc-summary-dir", type=Path, help="Directory for qc_summary.tsv and qc_summary.txt")
+    ap.add_argument("--collapsed-weight", type=float, default=0.25,
+                    help="Additional multiplier on repeat sites for --soft-depth (default: 0.25)")
+
+
+def _model_args(args: argparse.Namespace) -> dict:
+    return dict(
+        genetic_map=args.genetic_map, local_lam=args.local_lam,
+        alpha_ibd=args.alpha_ibd, estimate_alpha=args.estimate_alpha_ibd,
+    )
+
+
+def _call_qc_args(args: argparse.Namespace) -> dict:
+    return dict(
+        cohort_qc=args.cohort_qc, qc_summary_dir=args.qc_summary_dir,
+        soft_depth=args.soft_depth, collapsed_weight=args.collapsed_weight,
+    )
 
 
 def _inference_options(args: argparse.Namespace) -> InferenceOptions:
@@ -323,6 +357,7 @@ def cmd_count(args: argparse.Namespace) -> None:
         group_hits=args.group_hits,
         keep_obs=not args.no_obs,
         force=args.force_count,
+        capture_base_quality=args.base_qualities,
     )
     variants, sv_paths = _sv_counts(args, samples, cache_dir, scan=True)
     elapsed = time.perf_counter() - t0
@@ -369,6 +404,7 @@ def cmd_learn(args: argparse.Namespace) -> None:
         keep_obs=True,
         allow_cached_without_obs=True,
         prefer_cached_counts=True,
+        capture_base_quality=args.base_qualities,
     )
     panel_mat = hap_names = None
     if args.panel:
@@ -399,11 +435,20 @@ def cmd_learn(args: argparse.Namespace) -> None:
         inference_options=options,
         summary_json=getattr(args, "summary_json", None),
         summary_txt=getattr(args, "summary_txt", None),
+        **_model_args(args),
     )
 
 
 def _checkpoint_panel_inputs(panel, q, sv_panel):
     return {key: value for key, value in (("panel", panel), ("q", q), ("sv_panel", sv_panel)) if value is not None}
+
+
+def cmd_qc(args: argparse.Namespace) -> None:
+    result = annotate_cohort_vcf_qc(
+        args.vcf, args.out, ploidy=args.ploidy, summary_dir=args.summary_dir,
+        thresholds=CohortQCThresholds(min_dr2=args.min_dr2), index=True,
+    )
+    logger.info("[qc] annotated %d/%d records -> %s", result.evaluated, result.records, result.vcf_path)
 
 
 def cmd_call(args: argparse.Namespace) -> None:
@@ -418,6 +463,7 @@ def cmd_call(args: argparse.Namespace) -> None:
         ref_fa=args.ref,
         keep_obs=not args.site_only,
         allow_cached_without_obs=True,
+        capture_base_quality=args.base_qualities,
     )
     if args.site_only:
         cache_map = {name: (counts, None) for name, (counts, _) in cache_map.items()}
@@ -461,8 +507,11 @@ def cmd_call(args: argparse.Namespace) -> None:
         sv_em_iters=args.sv_em_iters,
         resume=args.resume,
         checkpoint_input_paths=_checkpoint_panel_inputs(args.panel, args.q, args.sv_panel if variants else None),
+        checkpoint_parameters={"capture_base_quality": True} if args.base_qualities else None,
         summary_json=getattr(args, "summary_json", None),
         summary_txt=getattr(args, "summary_txt", None),
+        **_model_args(args),
+        **_call_qc_args(args),
     )
 
 
@@ -503,6 +552,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         group_hits=args.group_hits,
         keep_obs=not args.no_obs,
         force=args.force_count,
+        capture_base_quality=args.base_qualities,
     )
 
     if args.no_obs:
@@ -529,6 +579,8 @@ def cmd_run(args: argparse.Namespace) -> None:
 
     freeze_panel = not args.no_freeze_panel
     upstream = {"em_mode": em_mode}
+    if args.base_qualities:
+        upstream["capture_base_quality"] = True
     if em_mode != "fixed":
         upstream.update(
             em_iters=args.em_iters, k_new=args.k_new, k_founders=args.k_founders,
@@ -559,6 +611,7 @@ def cmd_run(args: argparse.Namespace) -> None:
             em_max_samples=args.em_max_samples,
             resume=args.resume_em,
             inference_options=options,
+            **_model_args(args),
         )
         if em_mode in ("relearn", "denovo"):
             freeze_panel = False
@@ -599,6 +652,8 @@ def cmd_run(args: argparse.Namespace) -> None:
         checkpoint_parameters=upstream,
         summary_json=getattr(args, "summary_json", None),
         summary_txt=getattr(args, "summary_txt", None),
+        **_model_args(args),
+        **_call_qc_args(args),
     )
 
 
@@ -731,6 +786,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cnt.add_argument("--summary-json", help="Optional path to write machine-readable JSON run summary")
     p_cnt.add_argument("--summary-txt", help="Optional path to write a human-readable .txt run summary report")
     _add_kwin_args(p_cnt)
+    p_cnt.add_argument("--base-qualities", action="store_true", help="Capture Phred scores in fragment caches")
     _add_sv_args(p_cnt, count_only=True)
     _add_logging_args(p_cnt)
     p_cnt.set_defaults(func=cmd_count)
@@ -773,9 +829,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_cal.add_argument("--summary-json", help="Optional path to write machine-readable JSON run summary")
     p_cal.add_argument("--summary-txt", help="Optional path to write a human-readable .txt run summary report")
     _add_hmm_args(p_cal, can_estimate_copy_mismatch=True)
+    _add_call_qc_args(p_cal)
     _add_sv_args(p_cal)
     _add_logging_args(p_cal)
     p_cal.set_defaults(func=cmd_call)
+
+    p_qc = sub.add_parser("qc", help="Annotate a cohort VCF with PolyDose QC")
+    p_qc.add_argument("--vcf", type=Path, required=True, help="Input cohort VCF (.vcf or .vcf.gz)")
+    p_qc.add_argument("--out", type=Path, required=True, help="Annotated VCF path")
+    p_qc.add_argument("--ploidy", type=int, help="Ploidy if the VCF lacks a ploidy declaration")
+    p_qc.add_argument("--summary-dir", type=Path, help="Directory for qc_summary.tsv and qc_summary.txt")
+    p_qc.add_argument("--min-dr2", type=float, default=0.50, help="Flag DR2 below this value (default: 0.50)")
+    _add_logging_args(p_qc)
+    p_qc.set_defaults(func=cmd_qc)
 
     # run (end-to-end)
     p_run = sub.add_parser("run", help="End-to-end FASTQ -> kwin -> optional cohort EM -> joint VCF")
@@ -807,6 +873,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--summary-txt", help="Optional path to write a human-readable .txt run summary report")
     _add_kwin_args(p_run)
     _add_hmm_args(p_run, can_estimate_copy_mismatch=True)
+    _add_call_qc_args(p_run)
     _add_sv_args(p_run)
     _add_logging_args(p_run)
     p_run.set_defaults(func=cmd_run)

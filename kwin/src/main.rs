@@ -556,8 +556,9 @@ fn main() {
 
     let obs_path = std::env::var("KWIN_READS").ok().filter(|s| !s.is_empty());
     let want_obs = obs_path.is_some();
-    let obs: Mutex<Vec<(u64, u32, u8)>> = Mutex::new(Vec::new());
-    let extended_obs: Mutex<Vec<(u64, u32, u8)>> = Mutex::new(Vec::new());
+    let want_obs_qual = std::env::var_os("KWIN_READS_QUAL").is_some();
+    let obs: Mutex<Vec<(u64, u32, u8, u8)>> = Mutex::new(Vec::new());
+    let extended_obs: Mutex<Vec<(u64, u32, u8, u8)>> = Mutex::new(Vec::new());
     let comp = |b: u8| match b {
         b'A' => b'T',
         b'C' => b'G',
@@ -604,8 +605,8 @@ fn main() {
         }
         let mut placed = false;
         let mut rejected = false;
-        let mut my_obs: Vec<(u64, u32, u8)> = Vec::new();
-        let mut my_extended_obs: Vec<(u64, u32, u8)> = Vec::new();
+        let mut my_obs = Vec::new();
+        let mut my_extended_obs = Vec::new();
         for ((same, diag), hits) in &gl {
             if hits.len() < group_hits {
                 continue;
@@ -718,14 +719,15 @@ fn main() {
                     continue;
                 }
                 let ri = (sp as i64 - diag) as usize;
-                if rq[ri].saturating_sub(33) < minq {
+                let phred = rq[ri].saturating_sub(33);
+                if phred < minq {
                     continue;
                 }
                 let b = rs[ri];
                 if b != sites[si].r && b != sites[si].a {
                     continue;
                 }
-                let observation = (h, si as u32, (b == sites[si].a) as u8);
+                let observation = (h, si as u32, (b == sites[si].a) as u8, phred);
                 if !near_anchor {
                     my_extended_obs.push(observation);
                     continue;
@@ -849,7 +851,7 @@ fn main() {
     let mut observed = obs.into_inner().unwrap();
     let mut n_extended = 0usize;
     for group in ext.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
-        let (h, si, allele) = group[0];
+        let (h, si, allele, _) = group[0];
         let site = si as usize;
         if allele != group[group.len() - 1].2
             || seen[(h as usize ^ site) % SH].lock().unwrap().contains(&(h, si))
@@ -859,7 +861,7 @@ fn main() {
         let counts = if allele == 0 { &ref_cnt } else { &alt_cnt };
         counts[site].fetch_add(1, Ordering::Relaxed);
         if want_obs {
-            observed.push(group[0]);
+            observed.push(group[group.len() - 1]);
         }
         n_extended += 1;
     }
@@ -879,8 +881,12 @@ fn main() {
     if let Some(p) = obs_path {
         observed.sort_unstable();
         let mut w = BufWriter::new(std::fs::File::create(p).expect("KWIN_READS"));
-        for (h, si, a) in &observed {
-            writeln!(w, "{:016x}\t{}\t{}", h, si, a).unwrap();
+        for (h, si, a, quality) in &observed {
+            if want_obs_qual {
+                writeln!(w, "{:016x}\t{}\t{}\t{}", h, si, a, quality).unwrap();
+            } else {
+                writeln!(w, "{:016x}\t{}\t{}", h, si, a).unwrap();
+            }
         }
     }
     eprintln!(

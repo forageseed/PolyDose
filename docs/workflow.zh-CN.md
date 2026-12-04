@@ -134,6 +134,45 @@ polydose call --sites panel.sites.tsv --panel panel.panel.tsv --samplesheet samp
 
 Rust ABI 3 支持大状态空间的原生束搜索，包括 6× 和 8× 分析。`--hmm-engine auto` 或 `--hmm-engine rust` 可启用原生路径，支持片段、外部计数似然和 SV 锚点。窗口内有跨 SNP 的缓存片段观测时，`learn` 和 `run` 自动采用片段 EM。`--read-err` 设置拟合和分型的片段错配率，只有计数证据的窗口沿用位点级 EM。
 
+### 群体质控和软深度保护
+
+`polydose qc --vcf` 为已有群体 VCF 添加质控注记，输出
+`qc_summary.tsv` 和 `qc_summary.txt`。用 `--summary-dir` 指定汇总目录。
+倍性默认从输入头部读取，也可用 `--ploidy` 指定。`--min-dr2` 默认为 0.50。
+
+`call` 和 `run` 可用 `--cohort-qc` 为最终 VCF 添加同样的注记，
+用 `--qc-summary-dir` 指定汇总目录。系统提供 bgzip 和 tabix 时，
+压缩输出会生成 BGZF 文件和 tabix 索引。
+
+~~~bash
+polydose qc --vcf calls.vcf.gz --out audited.vcf.gz --summary-dir qc --min-dr2 0.7
+polydose call --sites sites.tsv --samplesheet samples.tsv --cache-dir cache \
+  --panel panel.tsv --soft-depth --cohort-qc --qc-summary-dir qc --out guarded.vcf.gz
+~~~
+
+`--soft-depth` 按各样本有覆盖位点的中位深度限制高深度证据，
+群体深度预筛标记为重复区的位点再乘 `--collapsed-weight`，默认 0.25，
+设为 0 可屏蔽。HMM 使用加权的浮点计数和确定性稀疏保留的片段观测。
+VCF 的 `AD` 和 `DP` 保留原始计数。`--soft-depth` 与
+`--max-depth-ratio` 二选一，群体质控注记可以独立启用。
+
+### 重组率、拷贝先验和碱基质量
+
+`learn`、`call` 和 `run` 可在三种重组设置中择一。`--lam` 使用固定物理率，
+`--genetic-map` 读取 `chrom pos cM` 三列图谱，含多个目标 SNP 的染色体至少需要两个锚点。
+`--local-lam` 按面板的连锁不平衡估计局部相对率，再按 HMM 窗口切片。
+提供参考面板时优先使用参考面板计算局部率。
+
+`--alpha-ibd` 将拷贝共享先验权重固定在 `[0, 1)`，默认使用均匀多重集先验。
+`--estimate-alpha-ibd` 基于首轮计数推断，从稀疏抽取的有覆盖位点中为
+每个样本估计权重。这两个选项互斥，估计值可在运行 JSON 中查询。
+
+扫描 FASTQ 时加 `--base-qualities` 可把 Phred 碱基质量保存到
+`.obs.npz` 的可选 `qual` 列。调用和 EM 会使用已保存的质量值。
+旧三列缓存沿用统一的 `--read-err`。原生质量感知发射和拷贝先验需要
+Rust ABI 3 与 priors 扩展 ABI 1。调用续跑会校验软深度、重组率、拷贝先验
+和片段观测缓存内容。
+
 ## 运行日志与统计汇总
 
 所有子命令（子命令前后均可放置）均支持 `--log-level {DEBUG,INFO,WARNING,ERROR}`、`-v`/`--verbose`、`-q`/`--quiet` 与 `--log-file PATH`（如 `run_log.txt`），输出带时间戳的纯文本样本/chunk 进度、吞吐速率、ETA、分阶段耗时与峰值内存 RSS。`build-panel`、`count`、`learn`、`call` 和 `run` 支持 `--summary-txt PATH` 与 `--summary-json PATH`。`discover` 支持 `--summary-txt PATH`。

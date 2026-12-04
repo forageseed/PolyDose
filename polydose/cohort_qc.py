@@ -294,18 +294,20 @@ def filter_or_cap_depth(
 
 
 def thin_fragment_observations(
-    observations: tuple[np.ndarray, np.ndarray, np.ndarray],
+    observations: tuple[np.ndarray, ...],
     weights: np.ndarray,
     *,
     site_offset: int = 0,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, ...]:
     """Apply per-observation retention to an unweighted fragment HMM interface.
 
     Hashing fragment ID and absolute site index makes thinning deterministic
     across overlapping chunks. Untouched sites retain every observation.
     """
-    fragment, site, allele = observations
-    if fragment.ndim != 1 or not (fragment.shape == site.shape == allele.shape):
+    if len(observations) not in (3, 4):
+        raise ValueError("Expected fragment, site, allele and optional Phred scores")
+    fragment, site = observations[:2]
+    if fragment.ndim != 1 or any(column.shape != fragment.shape for column in observations[1:]):
         raise ValueError("Expected matching one-dimensional fragment observation arrays")
     if (
         weights.ndim != 1 or not np.all((weights >= 0) & (weights <= 1))
@@ -325,7 +327,7 @@ def thin_fragment_observations(
     key ^= key >> 31
     keep = ~affected
     keep[affected] = ((key >> 11) * (1.0 / 2**53)) < weight[affected]
-    return fragment[keep], site[keep], allele[keep]
+    return tuple(column[keep] for column in observations)
 
 
 @dataclass(frozen=True)
@@ -582,6 +584,7 @@ def annotate_cohort_vcf_qc(
     sample_medians: ArrayLike | None = None,
     thresholds: CohortQCThresholds = CohortQCThresholds(),
     chunk_size: int = 256,
+    index: bool = False,
 ) -> VcfQCResult:
     """Stream PolyDose VCF into a new VCF and two summaries.
 
@@ -605,9 +608,13 @@ def annotate_cohort_vcf_qc(
             sample_medians = _sample_vcf_medians(source, n_samples)
     medians = _nonneg_array(sample_medians, "sample_medians")
 
+    compressed = dst.name.endswith(".vcf.gz")
+    tabix = shutil.which("tabix") if index and compressed and shutil.which("bgzip") else None
     with ExitStack() as stack:
         staged_vcf, staged_tsv, staged_txt = (_stage(stack, target) for target in (dst, tsv, txt))
-        with _vcf_input(src) as source, _vcf_output(staged_vcf, dst.name.endswith(".vcf.gz")) as output:
+        staged_index = Path(f"{staged_vcf}.tbi")
+        stack.callback(staged_index.unlink, missing_ok=True)
+        with _vcf_input(src) as source, _vcf_output(staged_vcf, compressed) as output:
             header, columns, n_samples, declared = _read_header(source)
             if ploidy is None:
                 ploidy = declared
@@ -645,6 +652,17 @@ def annotate_cohort_vcf_qc(
             if pending:
                 evaluated += _write_chunk(output, pending, medians, ploidy, thresholds, filter_counts, dr2_counts)
         _write_summaries(staged_tsv, staged_txt, n_records, evaluated, n_samples, filter_counts, dr2_counts)
+        if tabix is not None:
+            subprocess.run([tabix, "-f", "-p", "vcf", str(staged_vcf)], check=True)
+            if not staged_index.is_file():
+                raise RuntimeError("tabix did not create an index for the staged QC VCF")
         for staged, target in ((staged_tsv, tsv), (staged_txt, txt), (staged_vcf, dst)):
             os.replace(staged, target)
+        if index and compressed:
+            final_index = Path(f"{dst}.tbi")
+            if tabix is not None:
+                os.replace(staged_index, final_index)
+            else:
+                final_index.unlink(missing_ok=True)
+            Path(f"{dst}.csi").unlink(missing_ok=True)
     return VcfQCResult(dst, tsv, txt, medians, n_records, evaluated)

@@ -17,8 +17,16 @@ import numpy as np
 
 from . import __version__
 from ._hmm_rust import rust_abi_version, rust_library_path
-from ._inference import ChunkInference, InferenceOptions, Observations, StatePosteriors
+from ._inference import ChunkInference, InferenceOptions, StatePosteriors
 from .checkpoint import CallCheckpointStore
+from .cohort_qc import (
+    CohortQCThresholds,
+    annotate_cohort_vcf_qc,
+    compute_cohort_site_qc,
+    compute_soft_depth_weights,
+    filter_or_cap_depth,
+    thin_fragment_observations,
+)
 from .emission import EmissionParams, cap_depth, dosage_likelihoods, estimate_emission_params, fit_copy_mismatch
 from .hmm import (
     DEFAULT_LAM,
@@ -32,8 +40,9 @@ from .hmm import (
     num_states,
     prepare_panel_arrays,
 )
-from .kwin_runner import import_counts_file, sample_cache_paths, scan_cohort_fastq
+from .kwin_runner import import_counts_file, obs_has_quality, sample_cache_paths, scan_cohort_fastq
 from .log import format_duration, format_rss, get_logger, peak_rss_mib, write_summary_json, write_summary_txt
+from .model_priors import _validate_alpha, estimate_alpha_ibd, estimate_local_lam_from_panel, load_genetic_map_rho
 from .panel import Sites, load_panel_matrix, save_q_matrix
 from .sv import SvSite, fit_sv_carriers, infer_sv_dosage, load_sv_counts
 from .vcf_out import StreamingVcfWriter, VcfFormatter
@@ -187,6 +196,7 @@ def prepare_sample_caches(
     force: bool = False,
     allow_cached_without_obs: bool = False,
     prefer_cached_counts: bool = False,
+    capture_base_quality: bool = False,
 ) -> dict[str, tuple[Path, Path | None]]:
     """Populate `.counts.npz` and optional `.obs.npz` caches for all samples."""
     cdir = Path(cache_dir)
@@ -199,6 +209,11 @@ def prepare_sample_caches(
     for sp in samples:
         counts_npz, obs_npz, done_marker = sample_cache_paths(cdir, sp.sample)
         if not force and done_marker.is_file() and counts_npz.is_file():
+            if keep_obs and capture_base_quality and sp.fastqs and (
+                not obs_npz.is_file() or not obs_has_quality(obs_npz)
+            ):
+                fq_samples.append((sp.sample, sp.fastqs))
+                continue
             if not keep_obs or obs_npz.is_file():
                 cache_map[sp.sample] = (counts_npz, obs_npz if (keep_obs and obs_npz.is_file()) else None)
                 cache_hits += 1
@@ -257,6 +272,7 @@ def prepare_sample_caches(
             group_hits=group_hits,
             keep_obs=keep_obs,
             force=force,
+            capture_base_quality=capture_base_quality,
         )
         cache_map.update(fq_res)
 
@@ -280,13 +296,14 @@ def _init_em_worker(
     _EM_CTX["read_err"] = read_err
 
 
-def _load_window_observations(path: Path | str | None, lo: int, hi: int) -> Observations | None:
+def _load_window_observations(path: Path | str | None, lo: int, hi: int) -> tuple[np.ndarray, ...] | None:
     if path is None:
         return None
     with np.load(path) as data:
         site = data["site"]
         keep = (site >= lo) & (site < hi)
-        return data["frag"][keep], (site[keep] - lo).astype(np.int64), data["allele"][keep]
+        observations = data["frag"][keep], (site[keep] - lo).astype(np.int64), data["allele"][keep]
+        return (*observations, data["qual"][keep]) if "qual" in data.files else observations
 
 
 @dataclasses.dataclass
@@ -299,6 +316,7 @@ class _EmTask:
     extended: tuple[int, int]
     median_depth: np.ndarray | None
     obs_paths: Sequence[Path | None] | None
+    alpha_ibd: float | np.ndarray | None
 
 
 def _run_em_task(task: _EmTask) -> tuple[int, int, np.ndarray, np.ndarray]:
@@ -306,10 +324,25 @@ def _run_em_task(task: _EmTask) -> tuple[int, int, np.ndarray, np.ndarray]:
     observations = None if task.obs_paths is None else [
         _load_window_observations(path, *task.extended) for path in task.obs_paths
     ]
-    num, den = inference.em(
-        task.alt, task.depth, task.q, task.rho, median_depth=task.median_depth, observations=observations,
-        read_err=_EM_CTX["read_err"],
-    )
+    read_err = _EM_CTX["read_err"]
+    if isinstance(task.alpha_ibd, np.ndarray):
+        num = np.zeros(task.q.shape, dtype=np.float64)
+        den = np.zeros_like(num)
+        for j, alpha in enumerate(task.alpha_ibd):
+            batch = slice(j, j + 1)
+            sample_num, sample_den = inference.em(
+                task.alt[:, batch], task.depth[:, batch], task.q, task.rho, read_err=read_err,
+                median_depth=None if task.median_depth is None else task.median_depth[batch],
+                observations=None if observations is None else observations[batch],
+                alpha_ibd=float(alpha),
+            )
+            num += sample_num
+            den += sample_den
+    else:
+        num, den = inference.em(
+            task.alt, task.depth, task.q, task.rho, median_depth=task.median_depth, observations=observations,
+            read_err=read_err, alpha_ibd=task.alpha_ibd,
+        )
     core_s0, core_s1 = task.core
     origin = task.extended[0]
     core = slice(core_s0 - origin, core_s1 - origin)
@@ -324,11 +357,12 @@ def _init_call_worker(
     _CALL_CTX["read_err"] = read_err
 
 
-def _load_chunk_context(chunk_ctx_path: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _load_chunk_context(chunk_ctx_path: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
     if _WORKER_CHUNK_CACHE.get("path") != chunk_ctx_path:
         with np.load(chunk_ctx_path) as d:
             _WORKER_CHUNK_CACHE["path"] = chunk_ctx_path
-            _WORKER_CHUNK_CACHE["data"] = (d["Xr"], d["Xs"], d["rho"])
+            collapsed = d["collapsed"] if "collapsed" in d.files else None
+            _WORKER_CHUNK_CACHE["data"] = (d["Xr"], d["Xs"], d["rho"], collapsed)
     return _WORKER_CHUNK_CACHE["data"]  # type: ignore[return-value]
 
 
@@ -342,18 +376,23 @@ class _CallTask:
     extended: tuple[int, int]
     core: tuple[int, int]
     state_sites: tuple[int, ...]
+    alpha_ibd: float | np.ndarray | None
+    collapsed_weight: float
 
 
 def _run_call_batch(task: _CallTask) -> list[tuple[int, np.ndarray, np.ndarray, np.ndarray, StatePosteriors]]:
     ext_s0, ext_s1 = task.extended
     core_s0, core_s1 = task.core
-    Xr_chunk, Xs_chunk, rho_chunk = _load_chunk_context(task.chunk_ctx_path)
+    Xr_chunk, Xs_chunk, rho_chunk, collapsed = _load_chunk_context(task.chunk_ctx_path)
     inference = _CALL_CTX["inference"]
     read_err = _CALL_CTX["read_err"]
     core = slice(core_s0 - ext_s0, core_s1 - ext_s0)
     panel_haps = inference.options.panel_haps(Xs_chunk.shape[1], inference.ploidy)
-    backend = inference.options.backend(panel_haps, inference.ploidy)
-    individual = inference.needs_sample_selection(Xs_chunk.shape[1]) or (bool(task.state_sites) and backend == "python")
+    per_sample_prior = isinstance(task.alpha_ibd, np.ndarray)
+    backend = inference.options.backend(panel_haps, inference.ploidy, with_priors=not per_sample_prior and bool(task.alpha_ibd))
+    individual = per_sample_prior or inference.needs_sample_selection(Xs_chunk.shape[1]) or (
+        bool(task.state_sites) and backend == "python"
+    )
     results = []
     site_only: list[tuple[int, np.ndarray, np.ndarray, float | None]] = []
     for j, (s_idx, c_path, o_path) in enumerate(zip(task.sample_indices, task.counts_paths, task.obs_paths)):
@@ -367,10 +406,18 @@ def _run_call_batch(task: _CallTask) -> list[tuple[int, np.ndarray, np.ndarray, 
             continue
         alt_f = alt_ext.astype(np.float32)
         depth_f = ref_ext.astype(np.float32) + alt_f
+        if collapsed is not None:
+            weights = compute_soft_depth_weights(depth_f, med, collapsed, collapsed_weight=task.collapsed_weight)
+            alt_f, depth_f = alt_f * weights, depth_f * weights
+            if obs is not None:
+                obs = thin_fragment_observations(obs, weights, site_offset=ext_s0)
         states = dict.fromkeys(task.state_sites)
         post = inference.call_sample(
-            alt_f, depth_f, Xr_chunk, Xs_chunk, rho_chunk, obs=obs, read_err=read_err,
+            alt_f, depth_f, Xr_chunk, Xs_chunk, rho_chunk,
+            obs=None if obs is None else obs[:3], read_err=read_err,
+            qual=obs[3] if obs is not None and len(obs) == 4 else None,
             median_depth=med, state_posteriors=states if states else None,
+            alpha_ibd=float(task.alpha_ibd[j]) if per_sample_prior else task.alpha_ibd,
         )
         results.append((s_idx, post[core], ref_ext[core], alt_ext[core], states))
 
@@ -378,10 +425,14 @@ def _run_call_batch(task: _CallTask) -> list[tuple[int, np.ndarray, np.ndarray, 
         alt_b = np.column_stack([item[2] for item in site_only]).astype(np.float32)
         depth_b = np.column_stack([item[1] for item in site_only]).astype(np.float32) + alt_b
         med_b = None if task.median_depths is None else np.array([item[3] for item in site_only])
+        if collapsed is not None:
+            alt_b, depth_b = filter_or_cap_depth(
+                alt_b, depth_b, med_b, collapsed, collapsed_weight=task.collapsed_weight,
+            )
         states_b = [dict.fromkeys(task.state_sites) for _ in site_only]
         post_b = inference.call_sites(
             alt_b, depth_b, Xs_chunk, rho_chunk, median_depth=med_b,
-            state_posteriors=states_b if task.state_sites else None,
+            state_posteriors=states_b if task.state_sites else None, alpha_ibd=task.alpha_ibd,
         )
         for bi, (s_idx, ref_ext, alt_ext, _) in enumerate(site_only):
             results.append((s_idx, post_b[core, :, bi], ref_ext[core], alt_ext[core], states_b[bi]))
@@ -443,28 +494,119 @@ def _sample_depth_medians(paths: Sequence[Path]) -> np.ndarray:
     return medians
 
 
+def _cohort_rho(sites: Sites, source_panel: np.ndarray, lam: float, genetic_map, local_lam: bool) -> np.ndarray | None:
+    if genetic_map is not None:
+        if local_lam:
+            raise ValueError("Choose either a genetic map or panel-derived recombination rates")
+        return load_genetic_map_rho(sites, genetic_map)
+    if not local_lam:
+        return None
+    rates = estimate_local_lam_from_panel(sites, source_panel, base_lam=lam)
+    rho = np.empty(len(sites), dtype=np.float32)
+    for _, lo, hi in sites.chrom_slices:
+        rho[lo:hi] = compute_rho(sites.pos[lo:hi], local_lam=rates[lo:hi])
+    return rho
+
+
+def _window_rho(sites: Sites, window: slice, lam: float, profile: np.ndarray | None) -> np.ndarray:
+    if profile is None:
+        return compute_rho(sites.pos[window], lam=lam)
+    rho = profile[window].copy()
+    rho[0] = 0.0
+    return rho
+
+
+def _pilot_windows(sites: Sites) -> list[slice]:
+    windows = [
+        slice(start, min(start + 256, end))
+        for _, lo, end in sites.chrom_slices
+        for start in range(lo, end, 256)
+        if end - start >= 5
+    ]
+    indices = np.linspace(0, len(windows) - 1, min(8, len(windows)), dtype=int)
+    return [windows[i] for i in indices]
+
+
+def _cohort_copy_prior(
+    inference: ChunkInference,
+    sites: Sites,
+    panel: np.ndarray,
+    counts_paths: Sequence[Path],
+    median_depths: np.ndarray | None,
+    lam: float,
+    rho_profile: np.ndarray | None,
+    alpha_ibd: float | None,
+    estimate: bool,
+) -> float | np.ndarray | None:
+    if not estimate:
+        return _validate_alpha(alpha_ibd) or None
+    if alpha_ibd is not None or inference.ploidy < 2:
+        raise ValueError("Estimated alpha_ibd requires ploidy >= 2 and no fixed alpha_ibd")
+
+    # Fit each sample on the same bounded set of spaced, covered pilot SNPs.
+    windows = [(window, _window_rho(sites, window, lam, rho_profile)) for window in _pilot_windows(sites)]
+    values = np.zeros(len(counts_paths))
+    if not windows:
+        return values
+    for j, path in enumerate(counts_paths):
+        with np.load(path) as counts:
+            alt = counts["alt"].astype(np.float32)
+            depth = counts["ref"].astype(np.float32) + alt
+        median = None if median_depths is None else median_depths[j]
+        pilot_post, pilot_panel = [], []
+        for window, rho in windows:
+            a, d = alt[window], depth[window]
+            a_eff, d_eff = a, d
+            if inference.options.max_depth_ratio is not None:
+                a_eff, d_eff = cap_depth(a, d, inference.options.max_depth_ratio, median_depth=median)
+            held = np.arange(2, len(a), 5)
+            held = held[(d_eff[held] > 0) & (d_eff[held] == d[held])]
+            if not len(held):
+                continue
+            selected, _ = inference._panel_indices(panel[window], a_eff, d_eff)
+            post = inference.call_sample(a, d, selected, selected, rho, median_depth=median)
+            pilot_post.append(post[held])
+            pilot_panel.append(selected[held])
+        if pilot_post:
+            values[j] = estimate_alpha_ibd(
+                np.concatenate(pilot_post), np.concatenate(pilot_panel), inference.ploidy,
+            )
+    return values
+
+
+def _model_summary(
+    sample_names: Sequence[str],
+    alpha: float | np.ndarray | None,
+    genetic_map,
+    local_lam: bool,
+    quality_samples: int,
+) -> dict[str, object]:
+    model: dict[str, object] = {}
+    if genetic_map is not None or local_lam:
+        model["recombination"] = "genetic_map" if genetic_map is not None else "local_lam"
+    if isinstance(alpha, np.ndarray):
+        model["alpha_ibd"] = dict(zip(sample_names, alpha.tolist()))
+    elif alpha is not None:
+        model["alpha_ibd"] = alpha
+    if quality_samples:
+        model["base_quality_samples"] = quality_samples
+    return model
+
+
 def _pilot_count_windows(
     sites: Sites,
     counts_paths: Sequence[Path],
     lam: float,
     median_depths: np.ndarray | None,
+    rho_profile: np.ndarray | None = None,
 ):
     """Sample bounded blocks of nearby SNPs without spanning chromosome boundaries."""
-    windows = [
-        (start, min(start + 256, end))
-        for _, lo, end in sites.chrom_slices
-        for start in range(lo, end, 256)
-        if end - start >= 5
-    ]
-    window_indices = np.linspace(0, len(windows) - 1, min(8, len(windows)), dtype=int)
     sample_indices = np.linspace(0, len(counts_paths) - 1, min(24, len(counts_paths)), dtype=int)
     pilot_paths = [counts_paths[j] for j in sample_indices]
     medians = None if median_depths is None else median_depths[sample_indices]
-    for index in window_indices:
-        lo, hi = windows[index]
-        window = slice(lo, hi)
-        alt, depth = _load_counts_slice(pilot_paths, lo, hi)
-        yield window, alt, depth, compute_rho(sites.pos[window], lam=lam), medians
+    for window in _pilot_windows(sites):
+        alt, depth = _load_counts_slice(pilot_paths, window.start, window.stop)
+        yield window, alt, depth, _window_rho(sites, window, lam, rho_profile), medians
 
 
 def _flanking_dosage(inference, alt, depth, panel, rho, held, medians):
@@ -488,6 +630,7 @@ def _estimate_from_flanks(
     counts_paths: Sequence[Path],
     lam: float,
     median_depths: np.ndarray | None,
+    rho_profile: np.ndarray | None = None,
 ) -> ChunkInference:
     """Estimate on held-out pilot sites whose copy priors come from neighbouring counts."""
     if not inference.options.estimate_emission:
@@ -495,7 +638,7 @@ def _estimate_from_flanks(
     neutral = dataclasses.replace(inference.options, emission=EmissionParams(), estimate_emission=False)
     pilot = dataclasses.replace(inference, options=neutral)
     alt_pilot, depth_pilot, post_pilot = [], [], []
-    for window, alt, depth, rho, med in _pilot_count_windows(sites, counts_paths, lam, median_depths):
+    for window, alt, depth, rho, med in _pilot_count_windows(sites, counts_paths, lam, median_depths, rho_profile):
         held = np.arange(2, len(alt), 5)
         post = _flanking_dosage(pilot, alt, depth, panel[window], rho, held, med)
         eval_alt, eval_dp = alt[held], depth[held]
@@ -536,10 +679,11 @@ def _estimate_copy_mismatch_from_flanks(
     lam: float,
     theta: float,
     median_depths: np.ndarray | None,
+    rho_profile: np.ndarray | None = None,
 ) -> float:
     """Profile theta against the counts on masked sites with fully known panel dosage."""
     copied, reads = [], []
-    for window, alt, depth, rho, med in _pilot_count_windows(sites, counts_paths, lam, median_depths):
+    for window, alt, depth, rho, med in _pilot_count_windows(sites, counts_paths, lam, median_depths, rho_profile):
         reference = reference_panel[window]
         held = np.arange(2, len(alt), 5)
         hard = reference[held]
@@ -609,6 +753,10 @@ def fit_cohort_panel(
     summary_txt: str | Path | None = None,
     *,
     read_err: float = DEFAULT_READ_ERR,
+    genetic_map: str | Path | None = None,
+    local_lam: bool = False,
+    alpha_ibd: float | None = None,
+    estimate_alpha: bool = False,
 ) -> tuple[np.ndarray, list[str]]:
     """Learn or refine haplotype allele-probability matrix `q` via chunked cohort EM."""
     t_start = time.perf_counter()
@@ -618,6 +766,7 @@ def fit_cohort_panel(
     em_paths = [cache_map[name][0] for name in em_samples]
     obs_paths = [cache_map[name][1] for name in em_samples]
     fragment_samples = sum(path is not None for path in obs_paths)
+    quality_samples = sum(path is not None and obs_has_quality(path) for path in obs_paths)
     inference = ChunkInference(inference_options or InferenceOptions(), ploidy, seq_err, unif)
     ratio = inference.options.max_depth_ratio
     medians = None if ratio is None else np.empty(len(em_paths))
@@ -680,11 +829,14 @@ def fit_cohort_panel(
             logger.info("[em] resumed q from %s", q_path)
 
     t_fit0 = time.perf_counter()
-    inference = _estimate_from_flanks(inference, sites, q, em_paths, lam, medians)
+    rho_profile = _cohort_rho(sites, q if panel_mat is None else panel_mat, lam, genetic_map, local_lam)
+    inference = _estimate_from_flanks(inference, sites, q, em_paths, lam, medians, rho_profile)
+    alphas = _cohort_copy_prior(inference, sites, q, em_paths, medians, lam, rho_profile, alpha_ibd, estimate_alpha)
     fit_s = time.perf_counter() - t_fit0
 
     local_haps = inference.options.panel_haps(k, ploidy)
-    backend = inference.options.backend(local_haps, ploidy)
+    backend = inference.options.backend(local_haps, ploidy, with_priors=bool(quality_samples or alpha_ibd or estimate_alpha))
+    model = _model_summary(em_samples, alphas, genetic_map, local_lam, quality_samples)
     em_params = inference.options.emission
     rss_str = format_rss(show_peak=True)
     logger.info(
@@ -717,7 +869,7 @@ def fit_cohort_panel(
     chrom_chunks: list[tuple[int, int, int, int, np.ndarray]] = []
     for _, cs0, cs1 in sites.chrom_slices:
         pos_chrom = sites.pos[cs0:cs1]
-        rho_chrom = compute_rho(pos_chrom, lam=lam)
+        rho_chrom = _window_rho(sites, slice(cs0, cs1), lam, rho_profile)
         for ext_s0, ext_s1, core_s0, core_s1 in make_chunks(
             cs0, cs1, chunk_size, overlap=overlap, pos=pos_chrom, lam=lam
         ):
@@ -750,6 +902,7 @@ def fit_cohort_panel(
                         extended=(ext_s0, ext_s1),
                         median_depth=None if medians is None else medians[c : c + batch_size],
                         obs_paths=obs_paths[c : c + batch_size] if fragment_samples else None,
+                        alpha_ibd=alphas[c : c + batch_size] if isinstance(alphas, np.ndarray) else alphas,
                     )
                     for c in cols
                 ]
@@ -820,7 +973,7 @@ def fit_cohort_panel(
             "window_states": num_states(local_haps, ploidy),
             "backend": backend,
             "iters": iters,
-            "params": {"read_err": read_err},
+            "params": {"read_err": read_err, **model},
             "qc": {
                 "mean_depth": round(mean_dp, 4),
                 "free_share": round(float(free.mean()), 4),
@@ -931,6 +1084,18 @@ def _checkpoint_depth_qc(paths: Sequence[Path], reused: np.ndarray) -> tuple[int
     return depth_sum, covered_cells
 
 
+def _collapsed_chunk_mask(counts_paths, lo, hi, depth_medians, ploidy):
+    alt, depth = _load_counts_slice(counts_paths, lo, hi)
+    mask = np.empty(hi - lo, dtype=bool)
+    # Site QC is independent across rows. Bound the temporary float64 QC arrays.
+    batch = max(1, 1_000_000 // len(counts_paths))
+    for start in range(0, len(mask), batch):
+        rows = slice(start, start + batch)
+        qc = compute_cohort_site_qc((depth[rows] - alt[rows], alt[rows]), depth_medians, ploidy=ploidy)
+        mask[rows] = qc.collapsed_repeat
+    return mask
+
+
 def joint_call_cohort(
     sites: Sites,
     sample_names: Sequence[str],
@@ -963,6 +1128,14 @@ def joint_call_cohort(
     resume: bool = False,
     checkpoint_input_paths: Mapping[str, str | Path] | None = None,
     checkpoint_parameters: Mapping[str, object] | None = None,
+    cohort_qc: bool = False,
+    qc_summary_dir: str | Path | None = None,
+    soft_depth: bool = False,
+    collapsed_weight: float = 0.25,
+    genetic_map: str | Path | None = None,
+    local_lam: bool = False,
+    alpha_ibd: float | None = None,
+    estimate_alpha: bool = False,
 ) -> Path:
     """Stream chromosome-by-chromosome, chunk-by-chunk joint calling into a multi-sample VCF."""
     t_start = time.perf_counter()
@@ -973,13 +1146,20 @@ def joint_call_cohort(
     k = Xr.shape[1]
     n_samples = len(sample_names)
     requested_options = inference_options or InferenceOptions()
+    if soft_depth and requested_options.max_depth_ratio is not None:
+        raise ValueError("Soft depth and max_depth_ratio are mutually exclusive")
+    if not 0 <= collapsed_weight <= 1:
+        raise ValueError("collapsed_weight must be in [0, 1]")
     inference = ChunkInference(requested_options, ploidy, seq_err, unif)
     local_haps = inference.options.panel_haps(k, ploidy)
-    backend = inference.options.backend(local_haps, ploidy)
     window_states = num_states(local_haps, ploidy)
     counts_paths = [cache_map[name][0] for name in sample_names]
-    depth_medians = None if inference.options.max_depth_ratio is None else _sample_depth_medians(counts_paths)
-    inference = _estimate_from_flanks(inference, sites, Xs, counts_paths, lam, depth_medians)
+    depth_medians = (
+        _sample_depth_medians(counts_paths)
+        if soft_depth or cohort_qc or inference.options.max_depth_ratio is not None else None
+    )
+    rho_profile = _cohort_rho(sites, Xs if panel_mat is None else panel_mat, lam, genetic_map, local_lam)
+    inference = _estimate_from_flanks(inference, sites, Xs, counts_paths, lam, depth_medians, rho_profile)
     effective_theta = theta
     if inference.options.estimate_copy_mismatch:
         if panel_mat is None or (q_mat is not None and not freeze_panel):
@@ -991,13 +1171,16 @@ def joint_call_cohort(
         else:
             fitted_theta = _estimate_copy_mismatch_from_flanks(
                 inference, sites, Xr, Xs, counts_paths,
-                lam=lam, theta=theta, median_depths=depth_medians,
+                lam=lam, theta=theta, median_depths=depth_medians, rho_profile=rho_profile,
             )
             if fitted_theta != theta:
                 effective_theta = fitted_theta
                 Xr, Xs = prepare_panel_arrays(
                     q_mat=q_mat, panel_mat=panel_mat, theta=fitted_theta, freeze_panel=freeze_panel,
                 )
+    alphas = _cohort_copy_prior(
+        inference, sites, Xs, counts_paths, depth_medians, lam, rho_profile, alpha_ibd, estimate_alpha,
+    )
 
     # Keep coordinator chunk buffer bounded (~400-500 MB) even for thousands of samples.
     target_cells = 25_000_000
@@ -1023,6 +1206,10 @@ def joint_call_cohort(
     counts_all = [str(path) for path in counts_paths]
     obs_all = [str(cache_map[name][1]) if cache_map[name][1] is not None else None for name in sample_names]
     fragment_samples = sum(path is not None for path in obs_all)
+    quality_samples = sum(path is not None and obs_has_quality(path) for path in obs_all)
+    base_backend = inference.options.backend(local_haps, ploidy)
+    backend = inference.options.backend(local_haps, ploidy, with_priors=bool(quality_samples or alpha_ibd or estimate_alpha))
+    model = _model_summary(sample_names, alphas, genetic_map, local_lam, quality_samples)
     prep_s = time.perf_counter() - t_start
 
     em_p = inference.options.emission
@@ -1035,6 +1222,8 @@ def joint_call_cohort(
         f", max_depth_ratio={inference.options.max_depth_ratio:g}"
         if inference.options.max_depth_ratio is not None else ""
     )
+    if soft_depth:
+        depth_guard_str = f", soft_depth=true, collapsed_weight={collapsed_weight:g}"
     chrom_label = "chrom" if len(sites.chroms) == 1 else "chroms"
     logger.info(
         "[call] Cohort: samples=%d, sites=%s (%d %s), ploidy=%dx, K=%d (window_haps=%d, window_states=%s) | "
@@ -1099,8 +1288,17 @@ def joint_call_cohort(
     reused_chunks = new_chunks = 0
     checkpoint_prep_s = reuse_s = assembly_s = 0.0
     compression_threads = min(4, max(1, nproc))
+    final_path = Path(out_vcf_path)
+    qc_result = None
+    qc_s = 0.0
     # Forked workers inherit the bgzip pipe. Join them before the writer waits for EOF.
     with ExitStack() as output:
+        call_path = final_path
+        if cohort_qc:
+            qc_root = Path(work_dir) if work_dir is not None else final_path.parent
+            qc_root.mkdir(parents=True, exist_ok=True)
+            raw_dir = Path(output.enter_context(tempfile.TemporaryDirectory(prefix="polydose_qc_", dir=qc_root)))
+            call_path = raw_dir / "raw.vcf"
         ctx_root = pool = None
         with ExitStack() as workers:
             if resume:
@@ -1122,10 +1320,12 @@ def joint_call_cohort(
                 if sv_sites:
                     for name, counts in zip(sample_names, sv_counts_paths):
                         inputs[f"sample:{name}:sv_counts"] = counts
-                use_rust = backend in {"rust", "beam-rust"}
+                use_rust = base_backend in {"rust", "beam-rust"}
                 library = rust_library_path() if use_rust else None
                 if library is not None:
                     inputs["rust_hmm"] = library
+                if genetic_map is not None:
+                    inputs["genetic_map"] = genetic_map
                 parameters = {
                     "algorithm": __version__, "backend": backend,
                     "rust_abi": rust_abi_version() if use_rust else None,
@@ -1139,6 +1339,13 @@ def joint_call_cohort(
                     "reference_panel": _matrix_fingerprint(Xr), "emission_panel": _matrix_fingerprint(Xs),
                     "sv_panel": _matrix_fingerprint(sv_panel), "upstream": dict(checkpoint_parameters or {}),
                 }
+                if model:
+                    parameters["model"] = {**model, "rho": _matrix_fingerprint(rho_profile)}
+                if soft_depth:
+                    parameters["soft_depth"] = {
+                        "collapsed_weight": collapsed_weight,
+                        "thresholds": dataclasses.asdict(CohortQCThresholds()),
+                    }
                 checkpoint = output.enter_context(CallCheckpointStore(
                     work_dir, parameters=parameters, sample_names=sample_names, sites=sites,
                     chunks=[(lo, hi) for _, _, lo, hi in windows],
@@ -1150,7 +1357,7 @@ def joint_call_cohort(
                 plan = chromosome_chunks()
                 t_open = time.perf_counter()
                 writer = output.enter_context(StreamingVcfWriter(
-                    out_path=out_vcf_path, sites=sites, sample_names=sample_names, ploidy=ploidy,
+                    out_path=call_path, sites=sites, sample_names=sample_names, ploidy=ploidy,
                     contig_lengths=contig_lengths, threads=compression_threads, include_sv=bool(sv_sites),
                 ))
                 write_s += time.perf_counter() - t_open
@@ -1186,11 +1393,16 @@ def joint_call_cohort(
                                     nproc, initializer=_init_call_worker, initargs=(inference, read_err),
                                 ))
                         if rho_chrom is None:
-                            rho_chrom = compute_rho(sites.pos[cs0:cs1], lam=lam)
+                            rho_chrom = _window_rho(sites, slice(cs0, cs1), lam, rho_profile)
                         rho_chunk = rho_chrom[ext_s0 - cs0:ext_s1 - cs0].copy()
                         rho_chunk[0] = 0.0
                         ctx_path = ctx_root / f"chunk_{chunk_index}.npz"
-                        np.savez(ctx_path, Xr=Xr[ext_s0:ext_s1], Xs=Xs[ext_s0:ext_s1], rho=rho_chunk)
+                        chunk_arrays = {"Xr": Xr[ext_s0:ext_s1], "Xs": Xs[ext_s0:ext_s1], "rho": rho_chunk}
+                        if soft_depth:
+                            chunk_arrays["collapsed"] = _collapsed_chunk_mask(
+                                counts_paths, ext_s0, ext_s1, depth_medians, ploidy,
+                            )
+                        np.savez(ctx_path, **chunk_arrays)
                         variants = core_variants(core_s0, core_s1)
                         state_sites = tuple(int(i) - ext_s0 for i in unique_anchors[a0:a1])
                         priors = {site: [None] * n_samples for site in state_sites}
@@ -1202,6 +1414,8 @@ def joint_call_cohort(
                                 median_depths=None if depth_medians is None else depth_medians[b_idxs],
                                 chunk_ctx_path=str(ctx_path), extended=(ext_s0, ext_s1), core=(core_s0, core_s1),
                                 state_sites=state_sites,
+                                alpha_ibd=alphas[b_idxs] if isinstance(alphas, np.ndarray) else alphas,
+                                collapsed_weight=collapsed_weight,
                             )
                             for b_idxs in sample_idx_batches
                         ]
@@ -1280,7 +1494,7 @@ def joint_call_cohort(
                     reuse_s += time.perf_counter() - t_reuse
                 t_assembly = time.perf_counter()
                 out_path = checkpoint.assemble(
-                    out_vcf_path, formatter.header(contig_lengths, bool(sv_sites)),
+                    call_path, formatter.header(contig_lengths, bool(sv_sites)),
                     threads=compression_threads, index=True,
                 )
                 assembly_s = time.perf_counter() - t_assembly
@@ -1289,9 +1503,19 @@ def joint_call_cohort(
                     checkpoint.path, reused_chunks, new_chunks, reuse_s, hmm_s + sv_s, assembly_s,
                 )
             else:
-                out_path = Path(out_vcf_path)
+                out_path = call_path
         t_close = time.perf_counter()
-    write_s += time.perf_counter() - t_close + assembly_s
+        if cohort_qc:
+            if checkpoint is None:
+                writer.close()
+            t_qc = time.perf_counter()
+            qc_result = annotate_cohort_vcf_qc(
+                call_path, final_path, ploidy=ploidy, summary_dir=qc_summary_dir, sample_medians=depth_medians, index=True,
+            )
+            qc_s = time.perf_counter() - t_qc
+            out_path = qc_result.vcf_path
+            logger.info("[qc] annotated %d/%d records -> %s", qc_result.evaluated, qc_result.records, out_path)
+    write_s += time.perf_counter() - t_close + assembly_s - qc_s
 
     total_s = time.perf_counter() - t_start
     total_cells = max(1, total_sites * max(1, n_samples))
@@ -1342,6 +1566,7 @@ def joint_call_cohort(
                 "emission_rho": round(float(em_p.rho), 6),
                 "ref_bias": round(float(em_p.ref_bias), 6),
                 "max_depth_ratio": inference.options.max_depth_ratio,
+                **model,
             },
             "qc": {
                 "mean_depth": round(mean_dp, 4),
@@ -1357,6 +1582,14 @@ def joint_call_cohort(
             "peak_rss_mib": None if pk is None else round(pk, 2),
             "output": str(out_path),
         }
+        if soft_depth:
+            call_payload["params"].update(soft_depth=True, collapsed_weight=collapsed_weight)
+        if qc_result is not None:
+            call_payload["qc"].update(
+                records_evaluated=qc_result.evaluated,
+                summary_tsv=str(qc_result.summary_tsv), summary_txt=str(qc_result.summary_txt),
+            )
+            call_payload["timings_s"]["cohort_qc"] = round(qc_s, 3)
         if checkpoint is not None:
             call_payload["checkpoint"] = {
                 "path": str(checkpoint.path), "reused_chunks": reused_chunks, "new_chunks": new_chunks,
