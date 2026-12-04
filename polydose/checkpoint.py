@@ -71,9 +71,8 @@ def _lock_file(stream: BinaryIO) -> None:
 
 
 @contextmanager
-def _vcf_output(path: Path, compressed: bool, threads: int) -> Iterator[BinaryIO]:
+def _vcf_output(path: Path, compressed: bool, threads: int, bgzip: str | None) -> Iterator[BinaryIO]:
     with path.open("wb") as raw:
-        bgzip = shutil.which("bgzip") if compressed else None
         if bgzip:
             with subprocess.Popen([bgzip, "-@", str(threads), "-c"], stdin=subprocess.PIPE, stdout=raw) as proc:
                 assert proc.stdin is not None
@@ -302,8 +301,9 @@ class CallCheckpointStore:
 
     def assemble(
         self, out_path: str | Path, header: str, *, cleanup: bool = False, threads: int = 1,
+        index: bool = False,
     ) -> Path:
-        """Validate and atomically publish a VCF. The caller owns index creation."""
+        """Validate and atomically publish a VCF, optionally refreshing its tabix index."""
         self._fragment_key(0)
         expected_header = [
             "#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO", "FORMAT", *self._samples,
@@ -321,10 +321,13 @@ class CallCheckpointStore:
         if destination.resolve().is_relative_to(self.path.resolve()):
             raise ValueError("VCF output must be outside the checkpoint directory")
         destination.parent.mkdir(parents=True, exist_ok=True)
+        compressed = destination.suffix == ".gz"
+        bgzip = shutil.which("bgzip") if compressed else None
+        tabix = shutil.which("tabix") if index and bgzip else None
         committed = []
         previous = None
         with _temporary_file(destination.parent, destination.name + ".") as stage:
-            with _vcf_output(stage, destination.suffix == ".gz", threads) as output:
+            with _vcf_output(stage, compressed, threads, bgzip) as output:
                 output.write(("\n".join(lines) + "\n").encode("utf-8"))
                 for index in range(len(self._chunks)):
                     candidate = self._candidate(index)
@@ -338,7 +341,27 @@ class CallCheckpointStore:
                         raise ValueError(f"VCF fragments are out of order at chunk {index}")
                     previous = last
                     committed.append(fragment)
-            _publish(stage, destination)
+            staged_index = Path(f"{stage}.tbi")
+            try:
+                if tabix:
+                    # Validate the index before replacing an existing data file and index.
+                    subprocess.run([tabix, "-f", "-p", "vcf", str(stage)], check=True)
+                    if not staged_index.is_file():
+                        raise RuntimeError("tabix did not create an index for the staged VCF")
+                _publish(stage, destination)
+                if index and compressed:
+                    final_index = Path(f"{destination}.tbi")
+                    try:
+                        Path(f"{destination}.csi").unlink(missing_ok=True)
+                        if tabix:
+                            _publish(staged_index, final_index)
+                        else:
+                            final_index.unlink(missing_ok=True)
+                    except OSError:
+                        final_index.unlink(missing_ok=True)
+                        raise
+            finally:
+                staged_index.unlink(missing_ok=True)
         if cleanup:
             for fragment in committed:
                 fragment.unlink()

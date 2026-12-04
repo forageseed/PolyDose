@@ -312,6 +312,16 @@ def format_summary_txt(payload: dict[str, Any]) -> str:
         if qc_lines:
             lines.extend(["", "[Data Quality]", *qc_lines])
 
+    checkpoint = payload.get("checkpoint")
+    if isinstance(checkpoint, dict):
+        lines.extend([
+            "", "[Call Checkpoint]",
+            _kv("Directory", checkpoint["path"]),
+            _kv("Reused Chunks", checkpoint["reused_chunks"]),
+            _kv("New Chunks", checkpoint["new_chunks"]),
+            _kv("Reused SNP Sites", checkpoint["reused_sites"]),
+        ])
+
     timings = payload.get("timings_s")
     peak_rss = payload.get("peak_rss_mib")
     if (isinstance(timings, dict) and timings) or peak_rss is not None:
@@ -325,6 +335,10 @@ def format_summary_txt(payload: dict[str, Any]) -> str:
                 "hmm": "HMM Time",
                 "sv": "SV Time",
                 "write": "VCF Write Time",
+                "checkpoint_prep": "Checkpoint Setup",
+                "checkpoint_reuse": "Checkpoint Reuse",
+                "new_compute": "New HMM/SV Time",
+                "checkpoint_assembly": "Checkpoint Assembly",
                 "total": "Total Wall Time",
             }
             for key, sec in timings.items():

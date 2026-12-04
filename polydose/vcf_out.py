@@ -7,7 +7,7 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Iterable, Sequence, TextIO
 
 import numpy as np
 
@@ -45,53 +45,17 @@ def compute_site_info(
     return geno, ds, mp, ns, tot_dp, ac, af, dr2, depth_chunk
 
 
-class StreamingVcfWriter:
-    """Chunk-streaming VCF 4.2 writer supporting plain `.vcf` and bgzip/gzip `.vcf.gz`."""
+class VcfFormatter:
+    """Format one header or write SNP and SV rows to a caller-owned text stream."""
 
-    def __init__(
-        self,
-        out_path: str | Path,
-        sites: Sites,
-        sample_names: Sequence[str],
-        ploidy: int = 4,
-        contig_lengths: dict[str, int] | None = None,
-        threads: int = 2,
-        include_sv: bool = False,
-    ) -> None:
-        self.out_path = Path(out_path)
-        self.out_path.parent.mkdir(parents=True, exist_ok=True)
-        self.tmp_path = self.out_path.with_name(self.out_path.name + ".tmp")
+    def __init__(self, sites: Sites, sample_names: Sequence[str], ploidy: int) -> None:
         self.sites = sites
         self.sample_names = list(sample_names)
         self.ploidy = ploidy
         self.gt_table = format_gt_table(ploidy)
         self.an = len(self.sample_names) * ploidy
-        self._proc: subprocess.Popen[bytes] | None = None
-        self._raw_fh = None
-        self._text_fh = None
-        self._used_bgzip = False
-        self._closed = False
 
-        is_gz = str(self.out_path).endswith(".gz")
-        bgzip_bin = shutil.which("bgzip") if is_gz else None
-        if is_gz and bgzip_bin:
-            self._raw_fh = open(self.tmp_path, "wb")
-            cmd = [bgzip_bin, "-c"]
-            if threads > 1:
-                cmd.extend(["-@", str(threads)])
-            self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=self._raw_fh)
-            assert self._proc.stdin is not None
-            self._used_bgzip = True
-            self._text_fh = io.TextIOWrapper(self._proc.stdin, encoding="utf-8", newline="\n")
-        elif is_gz:
-            self._text_fh = gzip.open(self.tmp_path, "wt", encoding="utf-8", newline="\n")
-        else:
-            self._text_fh = open(self.tmp_path, "w", encoding="utf-8", newline="\n")
-
-        self._write_header(contig_lengths, include_sv)
-
-    def _write_header(self, contig_lengths: dict[str, int] | None, include_sv: bool) -> None:
-        assert self._text_fh is not None
+    def header(self, contig_lengths: dict[str, int] | None, include_sv: bool) -> str:
         lines = [
             "##fileformat=VCFv4.2",
             f"##source=PolyDose_v{__version__}",
@@ -127,10 +91,11 @@ class StreamingVcfWriter:
                 "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + "\t".join(self.sample_names),
             ]
         )
-        self._text_fh.write("\n".join(lines) + "\n")
+        return "\n".join(lines) + "\n"
 
-    def write_chunk(
+    def write_snps(
         self,
+        sink: TextIO,
         s0: int,
         s1: int,
         post_chunk: np.ndarray,
@@ -138,7 +103,7 @@ class StreamingVcfWriter:
         alt_chunk: np.ndarray,
     ) -> None:
         """Write VCF lines for site slice [s0, s1)."""
-        self._write_records(self._snp_records(s0, s1), post_chunk, ref_chunk, alt_chunk)
+        self._write_records(sink, self._snp_records(s0, s1), post_chunk, ref_chunk, alt_chunk)
 
     def _snp_records(self, start: int, stop: int) -> Iterable[tuple[str, int, str, str, str, str]]:
         for i in range(start, stop):
@@ -147,8 +112,9 @@ class StreamingVcfWriter:
                 self.sites.ids[i], self.sites.ref[i], self.sites.alt[i], "",
             )
 
-    def write_mixed_chunk(
+    def write_snps_and_svs(
         self,
+        sink: TextIO,
         s0: int,
         s1: int,
         post_chunk: np.ndarray,
@@ -166,6 +132,7 @@ class StreamingVcfWriter:
         )
         order = sorted(range(len(records)), key=lambda i: records[i][1])
         self._write_records(
+            sink,
             (records[i] for i in order),
             np.concatenate((post_chunk, sv_post))[order],
             np.concatenate((ref_chunk, sv_ref))[order],
@@ -174,12 +141,12 @@ class StreamingVcfWriter:
 
     def _write_records(
         self,
+        sink: TextIO,
         records: Iterable[tuple[str, int, str, str, str, str]],
         post_chunk: np.ndarray,
         ref_chunk: np.ndarray,
         alt_chunk: np.ndarray,
     ) -> None:
-        assert self._text_fh is not None
         if not len(post_chunk):
             return
         dp_chunk = ref_chunk.astype(np.int64) + alt_chunk.astype(np.int64)
@@ -213,10 +180,67 @@ class StreamingVcfWriter:
 
             buf.append(prefix + "\t" + "\t".join(cells))
             if len(buf) >= 256:
-                self._text_fh.write("\n".join(buf) + "\n")
+                sink.write("\n".join(buf) + "\n")
                 buf.clear()
         if buf:
-            self._text_fh.write("\n".join(buf) + "\n")
+            sink.write("\n".join(buf) + "\n")
+
+
+class StreamingVcfWriter(VcfFormatter):
+    """Chunk-streaming VCF 4.2 writer supporting plain `.vcf` and bgzip/gzip `.vcf.gz`."""
+
+    def __init__(
+        self,
+        out_path: str | Path,
+        sites: Sites,
+        sample_names: Sequence[str],
+        ploidy: int = 4,
+        contig_lengths: dict[str, int] | None = None,
+        threads: int = 2,
+        include_sv: bool = False,
+    ) -> None:
+        super().__init__(sites, sample_names, ploidy)
+        self.out_path = Path(out_path)
+        self.out_path.parent.mkdir(parents=True, exist_ok=True)
+        self.tmp_path = self.out_path.with_name(self.out_path.name + ".tmp")
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._raw_fh = None
+        self._text_fh = None
+        self._used_bgzip = False
+        self._closed = False
+
+        is_gz = str(self.out_path).endswith(".gz")
+        bgzip_bin = shutil.which("bgzip") if is_gz else None
+        if is_gz and bgzip_bin:
+            self._raw_fh = open(self.tmp_path, "wb")
+            cmd = [bgzip_bin, "-c"]
+            if threads > 1:
+                cmd.extend(["-@", str(threads)])
+            self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=self._raw_fh)
+            assert self._proc.stdin is not None
+            self._used_bgzip = True
+            self._text_fh = io.TextIOWrapper(self._proc.stdin, encoding="utf-8", newline="\n")
+        elif is_gz:
+            self._text_fh = gzip.open(self.tmp_path, "wt", encoding="utf-8", newline="\n")
+        else:
+            self._text_fh = open(self.tmp_path, "w", encoding="utf-8", newline="\n")
+
+        self._text_fh.write(self.header(contig_lengths, include_sv))
+
+    def write_chunk(
+        self, s0: int, s1: int, post_chunk: np.ndarray, ref_chunk: np.ndarray, alt_chunk: np.ndarray,
+    ) -> None:
+        assert self._text_fh is not None
+        self.write_snps(self._text_fh, s0, s1, post_chunk, ref_chunk, alt_chunk)
+
+    def write_mixed_chunk(
+        self, s0: int, s1: int, post_chunk: np.ndarray, ref_chunk: np.ndarray, alt_chunk: np.ndarray,
+        sv_sites: Sequence[SvSite], sv_post: np.ndarray, sv_ref: np.ndarray, sv_alt: np.ndarray,
+    ) -> None:
+        assert self._text_fh is not None
+        self.write_snps_and_svs(
+            self._text_fh, s0, s1, post_chunk, ref_chunk, alt_chunk, sv_sites, sv_post, sv_ref, sv_alt,
+        )
 
     def close(self) -> Path:
         if self._closed:

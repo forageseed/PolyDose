@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import platform
 import sys
 import time
@@ -12,7 +13,9 @@ import numpy as np
 from . import __version__
 from ._hmm_rust import rust_abi_version, rust_available, rust_library_path
 from ._inference import DEFAULT_BEAM_MASS, DEFAULT_BEAM_STATES, InferenceOptions
+from .build_panel import build_panel_from_assemblies, build_panel_from_pafs
 from .cohort import SampleSpec, fit_cohort_panel, joint_call_cohort, parse_samplesheet, prepare_sample_caches
+from .discover import discover_sites_from_cohort, discover_sites_from_vcf
 from .emission import EmissionParams
 from .hmm import DEFAULT_LAM, DEFAULT_READ_ERR, DEFAULT_SEQ_ERR, DEFAULT_THETA, DEFAULT_UNIF
 from .kwin_runner import build_decoy_cache, read_contig_lengths
@@ -200,6 +203,69 @@ def cmd_panel(args: argparse.Namespace) -> None:
     )
 
 
+def _named_haplotype_inputs(values: list[str]) -> dict[str, Path]:
+    named = {}
+    for value in values:
+        name, sep, raw_path = value.partition("=")
+        if not sep:
+            raw_path = value
+            filename = Path(value)
+            name = filename.with_suffix("").stem if filename.suffix.lower() == ".gz" else filename.stem
+        if not raw_path or name in named:
+            raise ValueError(f"Provide a path and a unique name for haplotype {name!r}")
+        named[name] = Path(raw_path)
+    return named
+
+
+def cmd_build_panel(args: argparse.Namespace) -> None:
+    started = datetime.now().isoformat(timespec="seconds")
+    options = dict(
+        region=args.region, min_mapq=args.min_mapq, min_aln_len=args.min_aln_len,
+        include_sv=not args.no_sv, min_sv_len=args.min_sv_len, max_sv_len=args.max_sv_len,
+    )
+    if args.pafs:
+        stats = build_panel_from_pafs(args.ref, _named_haplotype_inputs(args.pafs), args.out, **options)
+    else:
+        stats = build_panel_from_assemblies(
+            args.ref, _named_haplotype_inputs(args.haps), args.out, **options,
+            threads=args.threads, minimap2_bin=args.minimap2_bin, work_dir=args.work_dir,
+        )
+    if args.summary_json or args.summary_txt:
+        payload = {
+            "version": __version__, "command": "build-panel", "started_at": started,
+            "finished_at": datetime.now().isoformat(timespec="seconds"), "output": args.out,
+            "sites": stats["sites_written"], "sv_sites": stats["sv_sites_written"], "K": stats["haplotypes"],
+            "timings_s": {"total": stats.get("total_seconds", stats["elapsed_seconds"])},
+            **stats,
+        }
+        if args.summary_json:
+            write_summary_json(args.summary_json, payload)
+        if args.summary_txt:
+            write_summary_txt(args.summary_txt, payload)
+
+
+def cmd_discover(args: argparse.Namespace) -> None:
+    filters = dict(
+        region=args.region, min_depth_ratio=args.min_depth_ratio, max_depth_ratio=args.max_depth_ratio,
+        min_alt_reads=args.min_alt_reads, min_maf=args.min_maf, min_alt_samples=args.min_alt_samples,
+        summary_txt=args.summary_txt,
+    )
+    if args.vcf:
+        if args.max_missing_frac is not None:
+            filters["max_missing_frac"] = args.max_missing_frac
+        discover_sites_from_vcf(args.vcf, args.out, **filters)
+        return
+    if not args.ref:
+        raise ValueError("--ref is required with --bams or --samplesheet")
+    if args.max_missing_frac is not None:
+        raise ValueError("--max-missing-frac applies to --vcf")
+    discover_sites_from_cohort(
+        args.ref, args.samplesheet or args.bams, args.out, **filters,
+        max_samples=args.max_samples, aligner=args.aligner, threads=args.threads,
+        min_mapq=args.min_mapq, min_baseq=args.min_baseq, work_dir=args.work_dir,
+    )
+
+
 def cmd_index(args: argparse.Namespace) -> None:
     t0 = time.perf_counter()
     decoy_list: list[str] = []
@@ -300,7 +366,9 @@ def cmd_learn(args: argparse.Namespace) -> None:
         sites=sites,
         cache_dir=cache_dir,
         ref_fa=args.ref,
-        keep_obs=False,
+        keep_obs=True,
+        allow_cached_without_obs=True,
+        prefer_cached_counts=True,
     )
     panel_mat = hap_names = None
     if args.panel:
@@ -319,6 +387,7 @@ def cmd_learn(args: argparse.Namespace) -> None:
         iters=args.iters,
         lam=args.lam,
         theta=args.theta,
+        read_err=args.read_err,
         seq_err=args.seq_err,
         unif=args.unif,
         chunk_size=args.chunk_size,
@@ -331,6 +400,10 @@ def cmd_learn(args: argparse.Namespace) -> None:
         summary_json=getattr(args, "summary_json", None),
         summary_txt=getattr(args, "summary_txt", None),
     )
+
+
+def _checkpoint_panel_inputs(panel, q, sv_panel):
+    return {key: value for key, value in (("panel", panel), ("q", q), ("sv_panel", sv_panel)) if value is not None}
 
 
 def cmd_call(args: argparse.Namespace) -> None:
@@ -386,6 +459,8 @@ def cmd_call(args: argparse.Namespace) -> None:
         sv_panel=carriers,
         sv_em=args.sv_em,
         sv_em_iters=args.sv_em_iters,
+        resume=args.resume,
+        checkpoint_input_paths=_checkpoint_panel_inputs(args.panel, args.q, args.sv_panel if variants else None),
         summary_json=getattr(args, "summary_json", None),
         summary_txt=getattr(args, "summary_txt", None),
     )
@@ -437,6 +512,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         panel_mat, hap_names = load_panel_matrix(args.panel, sites)
 
     q_mat = q_haps = None
+    q_path = args.q
     if args.q:
         q_mat, q_haps = load_panel_matrix(args.q, sites)
 
@@ -452,13 +528,18 @@ def cmd_run(args: argparse.Namespace) -> None:
             em_mode = "fixed"
 
     freeze_panel = not args.no_freeze_panel
+    upstream = {"em_mode": em_mode}
     if em_mode != "fixed":
-        out_q = work_dir / "panel_learned.q.tsv"
+        upstream.update(
+            em_iters=args.em_iters, k_new=args.k_new, k_founders=args.k_founders,
+            em_max_samples=args.em_max_samples, resume_em=args.resume_em,
+        )
+        q_path = work_dir / "panel_learned.q.tsv"
         q_mat, q_haps = fit_cohort_panel(
             sites=sites,
             sample_names=[s.sample for s in samples],
             cache_map=cache_map,
-            out_q_path=out_q,
+            out_q_path=q_path,
             mode=em_mode,
             panel_mat=panel_mat,
             panel_hap_names=hap_names,
@@ -468,6 +549,7 @@ def cmd_run(args: argparse.Namespace) -> None:
             iters=args.em_iters,
             lam=args.lam,
             theta=args.theta,
+            read_err=args.read_err,
             seq_err=args.seq_err,
             unif=args.unif,
             chunk_size=max(args.chunk_size, 50000),
@@ -512,6 +594,9 @@ def cmd_run(args: argparse.Namespace) -> None:
         sv_panel=carriers,
         sv_em=args.sv_em,
         sv_em_iters=args.sv_em_iters,
+        resume=args.resume,
+        checkpoint_input_paths=_checkpoint_panel_inputs(args.panel, q_path, args.sv_panel if variants else None),
+        checkpoint_parameters=upstream,
         summary_json=getattr(args, "summary_json", None),
         summary_txt=getattr(args, "summary_txt", None),
     )
@@ -568,6 +653,50 @@ def build_parser() -> argparse.ArgumentParser:
     p_pan.add_argument("--keep-monomorphic", action="store_true", help="Keep sites with no ALT allele in panel")
     _add_logging_args(p_pan)
     p_pan.set_defaults(func=cmd_panel)
+
+    p_build = sub.add_parser("build-panel", help="Build a SNP and SV panel from phased assemblies or PAFs")
+    p_build.add_argument("--ref", required=True, help="Reference FASTA")
+    build_inputs = p_build.add_mutually_exclusive_group(required=True)
+    build_inputs.add_argument("--haps", nargs="+", help="Haplotype FASTAs, optionally NAME=PATH")
+    build_inputs.add_argument("--pafs", nargs="+", help="Haplotype PAFs with cs tags, optionally NAME=PATH")
+    p_build.add_argument("--out", required=True, help="Output prefix for SNP and SV tables")
+    p_build.add_argument("--region", help="Genomic region CHROM[:START-END]")
+    p_build.add_argument("--min-mapq", type=int, default=20)
+    p_build.add_argument("--min-aln-len", type=int, default=10000)
+    p_build.add_argument("--no-sv", action="store_true", help="Build the SNP panel only")
+    p_build.add_argument("--min-sv-len", type=int, default=50)
+    p_build.add_argument("--max-sv-len", type=int, default=100000)
+    p_build.add_argument("--threads", type=int, default=4, help="Alignment threads for --haps")
+    p_build.add_argument("--minimap2-bin", help="minimap2 executable for --haps")
+    p_build.add_argument("--work-dir", help="Workspace for assembly alignments")
+    p_build.add_argument("--summary-json", help="Write a structured run summary")
+    p_build.add_argument("--summary-txt", help="Write a human-readable run summary")
+    _add_logging_args(p_build)
+    p_build.set_defaults(func=cmd_build_panel)
+
+    p_disc = sub.add_parser("discover", help="Discover cohort SNPs without a phased panel")
+    disc_inputs = p_disc.add_mutually_exclusive_group(required=True)
+    disc_inputs.add_argument("--vcf", help="Filter an existing VCF or VCF.gz allele pileup")
+    disc_inputs.add_argument("--bams", nargs="+", help="Coordinate-sorted sample BAM files")
+    disc_inputs.add_argument("--samplesheet", help="Cohort FASTQ samplesheet")
+    p_disc.add_argument("--ref", help="Reference FASTA, required for BAM and FASTQ inputs")
+    p_disc.add_argument("--out", required=True, help="Output four-column SNP TSV")
+    p_disc.add_argument("--region", help="Genomic region CHROM[:START-END]")
+    p_disc.add_argument("--max-samples", type=int, default=50)
+    p_disc.add_argument("--aligner", choices=["auto", "bwa-mem2", "minimap2"], default="auto")
+    p_disc.add_argument("--threads", type=int, default=8)
+    p_disc.add_argument("--min-mapq", type=int, default=20)
+    p_disc.add_argument("--min-baseq", type=int, default=20)
+    p_disc.add_argument("--min-depth-ratio", type=float, default=0.5)
+    p_disc.add_argument("--max-depth-ratio", type=float, default=1.6)
+    p_disc.add_argument("--min-alt-reads", type=int, default=4)
+    p_disc.add_argument("--min-maf", type=float, default=0.02)
+    p_disc.add_argument("--min-alt-samples", type=int, default=2)
+    p_disc.add_argument("--max-missing-frac", type=float, help="Maximum missing fraction for --vcf (default: 0.5)")
+    p_disc.add_argument("--work-dir", help="Workspace for alignments and pileups")
+    p_disc.add_argument("--summary-txt", help="Write a human-readable filtering summary")
+    _add_logging_args(p_disc)
+    p_disc.set_defaults(func=cmd_discover)
 
     # index
     p_idx = sub.add_parser("index", help="Build and cache decoy k-mer filter for kwin")
@@ -639,6 +768,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cal.add_argument("--q", help="Learned panel probability matrix (q.tsv)")
     p_cal.add_argument("--no-freeze-panel", action="store_true", help="Use q directly without pinning known 0/1 panel alleles")
     p_cal.add_argument("--site-only", action="store_true", help="Use count emissions even if .obs.npz exists")
+    p_cal.add_argument("--resume", action="store_true", help="Reuse verified call chunks in --cache-dir/call_ckpt")
     p_cal.add_argument("--out", required=True, help="Output VCF path (.vcf or .vcf.gz)")
     p_cal.add_argument("--summary-json", help="Optional path to write machine-readable JSON run summary")
     p_cal.add_argument("--summary-txt", help="Optional path to write a human-readable .txt run summary report")
@@ -671,6 +801,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--k-founders", type=int, default=16, help="Founders for denovo EM (default: 16)")
     p_run.add_argument("--em-max-samples", type=int, default=0, help="Max deepest samples for EM (0 = all)")
     p_run.add_argument("--resume-em", action="store_true", help="Resume EM from <work-dir>/panel_learned.q.tsv")
+    p_run.add_argument("--resume", action="store_true", help="Reuse verified call chunks in --work-dir/call_ckpt")
     p_run.add_argument("--no-freeze-panel", action="store_true", help="Do not pin original 0/1 panel entries when calling")
     p_run.add_argument("--summary-json", help="Optional path to write machine-readable JSON run summary")
     p_run.add_argument("--summary-txt", help="Optional path to write a human-readable .txt run summary report")

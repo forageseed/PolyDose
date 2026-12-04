@@ -97,6 +97,43 @@ These are for 18 test samples, 281k SNPs, read-level emission and the alignment 
 | Panel from a phased VCF (PGGB, Minigraph-Cactus) | implemented in CLI (`polydose panel` / [`scripts/vcf_to_panel.py`](../scripts/vcf_to_panel.py)); checked by round trip of the alfalfa panel (245,743 sites × 16 haplotypes) |
 | Real whole-genome runs, real 6× and 8× benchmarks | pending server benchmarks |
 
+## CLI workflows
+
+### Build a panel from phased assemblies
+
+~~~sh
+polydose build-panel --ref ref.fa --haps h1.fa h2.fa h3.fa h4.fa --out panel
+polydose build-panel --ref ref.fa --pafs h1=h1.paf h2=h2.paf h3=h3.paf h4=h4.paf \
+  --out panel --summary-json panel.json --summary-txt panel.txt
+~~~
+
+`--haps` aligns to the reference with minimap2. `--pafs` accepts existing PAFs with `cs` tags. Either input accepts `NAME=PATH` to set the panel column name. The prefix produces `.sites.tsv` and `.panel.tsv`, plus `.sv_sites.tsv` and `.sv_panel.tsv` when eligible breakpoint alleles are present. Use `--no-sv` for an SNP-only panel.
+
+### Discover SNPs without a phased panel
+
+~~~sh
+polydose discover --vcf pileup.vcf.gz --out sites.tsv --summary-txt discovery.txt
+polydose discover --ref ref.fa --bams s1.bam s2.bam --out sites.tsv
+polydose discover --ref ref.fa --samplesheet samples.tsv --out sites.tsv
+polydose run --ref ref.fa --sites sites.tsv --samplesheet samples.tsv \
+  --em-mode denovo --work-dir run --out calls.vcf.gz
+~~~
+
+The VCF route reads allele counts. The BAM and FASTQ routes use samtools and bcftools. FASTQ alignment uses bwa-mem2 or minimap2. The output site table can be passed directly to `run`.
+
+### Resume joint calling
+
+~~~sh
+polydose call --sites panel.sites.tsv --panel panel.panel.tsv --samplesheet samples.tsv \
+  --cache-dir cache --out calls.vcf.gz --resume --summary-json call.json
+~~~
+
+`call --resume` stores validated chunks under `<cache-dir>/call_ckpt`. `run --resume` uses `<work-dir>/call_ckpt`. Repeat the command with the same ordered samples, inputs and inference options to reuse completed SNP and SV chunks. An input or option mismatch reports the checkpoint location and preserves its files. The finished VCF is published atomically and indexed when `bgzip` and `tabix` are available. The summary records reused and new chunks and their timings. `run --resume-em` separately continues the panel fit from an existing q matrix.
+
+### Native beam and fragment EM
+
+With a Rust ABI 3 library, `--hmm-engine auto` or `--hmm-engine rust` supports native beam inference for large local state spaces, including 6× and 8× analysis. The beam can use fragments, external count likelihoods and SV anchors. `learn` and `run` use fragment-level EM when cached observations link SNPs within a window. `--read-err` sets the fragment mismatch rate for EM and calling. Windows with only count evidence use site-level EM.
+
 ## Logging and telemetry
 
-All CLI subcommands accept `--log-level {DEBUG,INFO,WARNING,ERROR}`, `-v`/`--verbose`, `-q`/`--quiet`, and `--log-file PATH` (e.g. `run_log.txt`, placed either before or after the subcommand) to emit timestamped plain-text progress lines with chunk/sample ETA, stage timing, and RSS telemetry. `count`, `learn`, `call`, and `run` also accept `--summary-txt PATH` (human-readable `.txt` report) and `--summary-json PATH` (machine-readable JSON).
+All CLI subcommands accept `--log-level {DEBUG,INFO,WARNING,ERROR}`, `-v`/`--verbose`, `-q`/`--quiet`, and `--log-file PATH` (e.g. `run_log.txt`, placed either before or after the subcommand) to emit timestamped plain-text progress lines with chunk/sample ETA, stage timing, and RSS telemetry. `build-panel`, `count`, `learn`, `call`, and `run` accept `--summary-txt PATH` and `--summary-json PATH`. `discover` accepts `--summary-txt PATH`.

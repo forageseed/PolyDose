@@ -4,6 +4,8 @@
 
 This page defines how PolyDose and other low-depth dosage callers are evaluated, and reports the first benchmark: autotetraploid alfalfa, chromosome 1. Any new species, panel or method should follow the same rules so that numbers stay comparable.
 
+For standard WGS runs, the default remains binomial count likelihoods with fragment emissions when linked observations are available. Report explicit beta-binomial or depth-guard settings with the benchmark arm that uses them.
+
 ## 1. Where the standard comes from
 
 Low-coverage genotype imputation in humans has a mature evaluation practice. We follow it and add what polyploid dosage needs.

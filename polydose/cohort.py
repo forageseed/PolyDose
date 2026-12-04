@@ -2,19 +2,23 @@
 from __future__ import annotations
 
 import csv
+from contextlib import ExitStack
 import dataclasses
 from datetime import datetime
+import hashlib
 import os
 import tempfile
 import time
 from multiprocessing import Pool
 from pathlib import Path
-from typing import Sequence
+from typing import Mapping, Sequence
 
 import numpy as np
 
 from . import __version__
+from ._hmm_rust import rust_abi_version, rust_library_path
 from ._inference import ChunkInference, InferenceOptions, Observations, StatePosteriors
+from .checkpoint import CallCheckpointStore
 from .emission import EmissionParams, cap_depth, dosage_likelihoods, estimate_emission_params, fit_copy_mismatch
 from .hmm import (
     DEFAULT_LAM,
@@ -32,7 +36,7 @@ from .kwin_runner import import_counts_file, sample_cache_paths, scan_cohort_fas
 from .log import format_duration, format_rss, get_logger, peak_rss_mib, write_summary_json, write_summary_txt
 from .panel import Sites, load_panel_matrix, save_q_matrix
 from .sv import SvSite, fit_sv_carriers, infer_sv_dosage, load_sv_counts
-from .vcf_out import StreamingVcfWriter
+from .vcf_out import StreamingVcfWriter, VcfFormatter
 
 logger = get_logger("polydose.cohort")
 
@@ -182,6 +186,7 @@ def prepare_sample_caches(
     keep_obs: bool = True,
     force: bool = False,
     allow_cached_without_obs: bool = False,
+    prefer_cached_counts: bool = False,
 ) -> dict[str, tuple[Path, Path | None]]:
     """Populate `.counts.npz` and optional `.obs.npz` caches for all samples."""
     cdir = Path(cache_dir)
@@ -198,7 +203,8 @@ def prepare_sample_caches(
                 cache_map[sp.sample] = (counts_npz, obs_npz if (keep_obs and obs_npz.is_file()) else None)
                 cache_hits += 1
                 continue
-            if allow_cached_without_obs and not sp.fastqs and sp.counts is None:
+            sample_only = not sp.fastqs and sp.counts is None
+            if (allow_cached_without_obs and sample_only) or (prefer_cached_counts and sp.obs is None):
                 cache_map[sp.sample] = (counts_npz, None)
                 cache_hits += 1
                 continue
@@ -268,8 +274,10 @@ _WORKER_CHUNK_CACHE: dict[str, object] = {}
 
 def _init_em_worker(
     inference: ChunkInference,
+    read_err: float,
 ) -> None:
     _EM_CTX["inference"] = inference
+    _EM_CTX["read_err"] = read_err
 
 
 def _load_window_observations(path: Path | str | None, lo: int, hi: int) -> Observations | None:
@@ -300,6 +308,7 @@ def _run_em_task(task: _EmTask) -> tuple[int, int, np.ndarray, np.ndarray]:
     ]
     num, den = inference.em(
         task.alt, task.depth, task.q, task.rho, median_depth=task.median_depth, observations=observations,
+        read_err=_EM_CTX["read_err"],
     )
     core_s0, core_s1 = task.core
     origin = task.extended[0]
@@ -598,6 +607,8 @@ def fit_cohort_panel(
     inference_options: InferenceOptions | None = None,
     summary_json: str | Path | None = None,
     summary_txt: str | Path | None = None,
+    *,
+    read_err: float = DEFAULT_READ_ERR,
 ) -> tuple[np.ndarray, list[str]]:
     """Learn or refine haplotype allele-probability matrix `q` via chunked cohort EM."""
     t_start = time.perf_counter()
@@ -689,10 +700,12 @@ def fit_cohort_panel(
         backend,
     )
     logger.info(
-        "[em] Params: threads=%d, batch_size=%d | fragment_samples=%d | free_share=%.3f | emission=%s (rho=%.4f, ref_bias=%.4f)%s%s",
+        "[em] Params: threads=%d, batch_size=%d | fragment_samples=%d, read_err=%g | free_share=%.3f | "
+        "emission=%s (rho=%.4f, ref_bias=%.4f)%s%s",
         nproc,
         batch_size,
         fragment_samples,
+        read_err,
         float(free.mean()),
         em_params.model,
         em_params.rho,
@@ -769,11 +782,12 @@ def fit_cohort_panel(
             )
 
     if nproc <= 1:
-        _init_em_worker(inference)
+        _init_em_worker(inference, read_err)
         run_iterations(lambda tasks: [_run_em_task(t) for t in tasks])
     else:
-        with Pool(nproc, initializer=_init_em_worker, initargs=(inference,)) as pool:
-            run_iterations(lambda tasks: pool.imap_unordered(_run_em_task, tasks, chunksize=1))
+        with Pool(nproc, initializer=_init_em_worker, initargs=(inference, read_err)) as pool:
+            # A refit must reduce the same inputs in the same order before call resume.
+            run_iterations(lambda tasks: pool.imap(_run_em_task, tasks, chunksize=1))
 
     em_s = time.perf_counter() - t_em0
     total_s = time.perf_counter() - t_start
@@ -806,6 +820,7 @@ def fit_cohort_panel(
             "window_states": num_states(local_haps, ploidy),
             "backend": backend,
             "iters": iters,
+            "params": {"read_err": read_err},
             "qc": {
                 "mean_depth": round(mean_dp, 4),
                 "free_share": round(float(free.mean()), 4),
@@ -899,6 +914,23 @@ def _call_sv_chunk(
     return np.stack(posterior).transpose(0, 2, 1), np.floor(ref + 0.5).astype(np.uint32), alt
 
 
+def _matrix_fingerprint(matrix: np.ndarray | None) -> dict | None:
+    if matrix is None:
+        return None
+    data = np.ascontiguousarray(matrix)
+    return {"shape": data.shape, "dtype": data.dtype.str, "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def _checkpoint_depth_qc(paths: Sequence[Path], reused: np.ndarray) -> tuple[int, int]:
+    depth_sum = covered_cells = 0
+    for path in paths:
+        with np.load(path) as counts:
+            depth = counts["ref"][reused].astype(np.uint32) + counts["alt"][reused].astype(np.uint32)
+        depth_sum += int(depth.sum(dtype=np.uint64))
+        covered_cells += int(np.count_nonzero(depth))
+    return depth_sum, covered_cells
+
+
 def joint_call_cohort(
     sites: Sites,
     sample_names: Sequence[str],
@@ -927,14 +959,21 @@ def joint_call_cohort(
     sv_em_iters: int = 20,
     summary_json: str | Path | None = None,
     summary_txt: str | Path | None = None,
+    *,
+    resume: bool = False,
+    checkpoint_input_paths: Mapping[str, str | Path] | None = None,
+    checkpoint_parameters: Mapping[str, object] | None = None,
 ) -> Path:
     """Stream chromosome-by-chromosome, chunk-by-chunk joint calling into a multi-sample VCF."""
     t_start = time.perf_counter()
     started_at = datetime.now().isoformat(timespec="seconds")
+    if resume and work_dir is None:
+        raise ValueError("Call checkpoints require a work directory")
     Xr, Xs = prepare_panel_arrays(q_mat=q_mat, panel_mat=panel_mat, theta=theta, freeze_panel=freeze_panel)
     k = Xr.shape[1]
     n_samples = len(sample_names)
-    inference = ChunkInference(inference_options or InferenceOptions(), ploidy, seq_err, unif)
+    requested_options = inference_options or InferenceOptions()
+    inference = ChunkInference(requested_options, ploidy, seq_err, unif)
     local_haps = inference.options.panel_haps(k, ploidy)
     backend = inference.options.backend(local_haps, ploidy)
     window_states = num_states(local_haps, ploidy)
@@ -1043,50 +1082,116 @@ def joint_call_cohort(
     done_sites = 0
     t_run0 = time.perf_counter()
 
-    tmp_ctx_dir = tempfile.TemporaryDirectory(prefix="polydose_call_", dir=str(work_dir) if work_dir else None)
-    try:
-        ctx_root = Path(tmp_ctx_dir.name)
+    def chromosome_chunks():
+        for cname, cs0, cs1 in sites.chrom_slices:
+            pos_chrom = sites.pos[cs0:cs1]
+            chunks = make_chunks(cs0, cs1, eff_chunk, overlap=overlap, pos=pos_chrom, lam=lam)
+            if target_anchors is not None:
+                chunks = _split_anchor_chunks(chunks, unique_anchors, target_anchors, cs0, cs1, pos_chrom, overlap, lam)
+            yield cname, cs0, cs1, chunks
 
-        def run_chunks(dispatch_fn) -> Path:
-            nonlocal hmm_s, sv_s, write_s, depth_sum, covered_cells, done_sites
-            t_open = time.perf_counter()
-            writer = StreamingVcfWriter(
-                out_path=out_vcf_path,
-                sites=sites,
-                sample_names=sample_names,
-                ploidy=ploidy,
-                contig_lengths=contig_lengths,
-                threads=min(4, max(1, nproc)),
-                include_sv=bool(sv_sites),
-            )
-            write_s += time.perf_counter() - t_open
-            with writer:
-                for cname, cs0, cs1 in sites.chrom_slices:
-                    pos_chrom = sites.pos[cs0:cs1]
-                    rho_chrom = compute_rho(pos_chrom, lam=lam)
-                    chunks = make_chunks(cs0, cs1, eff_chunk, overlap=overlap, pos=pos_chrom, lam=lam)
-                    if target_anchors is not None:
-                        chunks = _split_anchor_chunks(
-                            chunks, unique_anchors, target_anchors, cs0, cs1, pos_chrom, overlap, lam,
-                        )
-                    peak_anchors = 0
-                    n_chunks = len(chunks)
-                    for ch_i, (ext_s0, ext_s1, core_s0, core_s1) in enumerate(chunks):
-                        t_ch = time.perf_counter()
-                        rho_chunk = rho_chrom[ext_s0 - cs0 : ext_s1 - cs0].copy()
+    def core_variants(lo, hi):
+        v0, v1 = np.searchsorted(sorted_anchors, (lo, hi))
+        return sv_order[v0:v1]
+
+    checkpoint = None
+    reuse_mask = np.zeros(total_sites, dtype=bool) if resume else None
+    reused_chunks = new_chunks = 0
+    checkpoint_prep_s = reuse_s = assembly_s = 0.0
+    compression_threads = min(4, max(1, nproc))
+    with ExitStack() as workers:
+        ctx_root = pool = None
+        with ExitStack() as output:
+            if resume:
+                t_checkpoint = time.perf_counter()
+                plan = list(chromosome_chunks())
+                windows = [tuple(map(int, window)) for _, _, _, chunks in plan for window in chunks]
+                sv_by_chunk = {}
+                if sv_sites:
+                    for index, (_, _, lo, hi) in enumerate(windows):
+                        variants = core_variants(lo, hi)
+                        if len(variants):
+                            sv_by_chunk[index] = [sv_sites[i] for i in variants]
+                inputs = dict(checkpoint_input_paths or {})
+                for name in sample_names:
+                    counts, obs = cache_map[name]
+                    inputs[f"sample:{name}:counts"] = counts
+                    if obs is not None:
+                        inputs[f"sample:{name}:obs"] = obs
+                if sv_sites:
+                    for name, counts in zip(sample_names, sv_counts_paths):
+                        inputs[f"sample:{name}:sv_counts"] = counts
+                use_rust = backend in {"rust", "beam-rust"}
+                library = rust_library_path() if use_rust else None
+                if library is not None:
+                    inputs["rust_hmm"] = library
+                parameters = {
+                    "algorithm": __version__, "backend": backend,
+                    "rust_abi": rust_abi_version() if use_rust else None,
+                    "windows": windows, "ploidy": ploidy, "k": k,
+                    "lam": lam, "theta": theta, "effective_theta": effective_theta,
+                    "read_err": read_err, "seq_err": seq_err, "unif": unif, "freeze_panel": freeze_panel,
+                    "requested_inference": dataclasses.asdict(requested_options),
+                    "inference": dataclasses.asdict(inference.options),
+                    "chunk_size": eff_chunk, "overlap": overlap, "batch_size": max(1, batch_size),
+                    "sv_em": sv_em, "sv_em_iters": sv_em_iters, "contig_lengths": contig_lengths or {},
+                    "reference_panel": _matrix_fingerprint(Xr), "emission_panel": _matrix_fingerprint(Xs),
+                    "sv_panel": _matrix_fingerprint(sv_panel), "upstream": dict(checkpoint_parameters or {}),
+                }
+                checkpoint = output.enter_context(CallCheckpointStore(
+                    work_dir, parameters=parameters, sample_names=sample_names, sites=sites,
+                    chunks=[(lo, hi) for _, _, lo, hi in windows],
+                    sv_sites_by_chunk=sv_by_chunk, input_paths=inputs,
+                ))
+                formatter = VcfFormatter(sites, sample_names, ploidy)
+                checkpoint_prep_s = time.perf_counter() - t_checkpoint
+            else:
+                plan = chromosome_chunks()
+                t_open = time.perf_counter()
+                writer = output.enter_context(StreamingVcfWriter(
+                    out_path=out_vcf_path, sites=sites, sample_names=sample_names, ploidy=ploidy,
+                    contig_lengths=contig_lengths, threads=compression_threads, include_sv=bool(sv_sites),
+                ))
+                write_s += time.perf_counter() - t_open
+
+            chunk_index = -1
+            for cname, cs0, cs1, chunks in plan:
+                rho_chrom = None
+                peak_anchors = 0
+                n_chunks = len(chunks)
+                for ch_i, (ext_s0, ext_s1, core_s0, core_s1) in enumerate(chunks):
+                    t_ch = time.perf_counter()
+                    chunk_index += 1
+                    core_len = core_s1 - core_s0
+                    a0, a1 = np.searchsorted(unique_anchors, (core_s0, core_s1))
+                    peak_anchors = max(peak_anchors, a1 - a0)
+                    reused = False
+                    if checkpoint is not None:
+                        t_reuse = time.perf_counter()
+                        reused = checkpoint.has_chunk(chunk_index)
+                        if reused:
+                            reused_chunks += 1
+                            reuse_mask[core_s0:core_s1] = True
+                        reuse_s += time.perf_counter() - t_reuse
+                    if not reused:
+                        if ctx_root is None:
+                            ctx_root = Path(workers.enter_context(tempfile.TemporaryDirectory(
+                                prefix="polydose_call_", dir=str(work_dir) if work_dir else None,
+                            )))
+                            if nproc <= 1:
+                                _init_call_worker(inference, read_err)
+                            else:
+                                pool = workers.enter_context(Pool(
+                                    nproc, initializer=_init_call_worker, initargs=(inference, read_err),
+                                ))
+                        if rho_chrom is None:
+                            rho_chrom = compute_rho(sites.pos[cs0:cs1], lam=lam)
+                        rho_chunk = rho_chrom[ext_s0 - cs0:ext_s1 - cs0].copy()
                         rho_chunk[0] = 0.0
-                        ctx_path = ctx_root / f"chunk_{cname}_{ch_i}.npz"
-                        np.savez(
-                            ctx_path,
-                            Xr=Xr[ext_s0:ext_s1],
-                            Xs=Xs[ext_s0:ext_s1],
-                            rho=rho_chunk,
-                        )
-                        v0, v1 = np.searchsorted(sorted_anchors, (core_s0, core_s1))
-                        variants = sv_order[v0:v1]
-                        a0, a1 = np.searchsorted(unique_anchors, (core_s0, core_s1))
+                        ctx_path = ctx_root / f"chunk_{chunk_index}.npz"
+                        np.savez(ctx_path, Xr=Xr[ext_s0:ext_s1], Xs=Xs[ext_s0:ext_s1], rho=rho_chunk)
+                        variants = core_variants(core_s0, core_s1)
                         state_sites = tuple(int(i) - ext_s0 for i in unique_anchors[a0:a1])
-                        peak_anchors = max(peak_anchors, len(state_sites))
                         priors = {site: [None] * n_samples for site in state_sites}
                         tasks = [
                             _CallTask(
@@ -1094,20 +1199,19 @@ def joint_call_cohort(
                                 counts_paths=[counts_all[j] for j in b_idxs],
                                 obs_paths=[obs_all[j] for j in b_idxs],
                                 median_depths=None if depth_medians is None else depth_medians[b_idxs],
-                                chunk_ctx_path=str(ctx_path),
-                                extended=(ext_s0, ext_s1),
-                                core=(core_s0, core_s1),
+                                chunk_ctx_path=str(ctx_path), extended=(ext_s0, ext_s1), core=(core_s0, core_s1),
                                 state_sites=state_sites,
                             )
                             for b_idxs in sample_idx_batches
                         ]
-                        core_len = core_s1 - core_s0
                         post_buf = np.empty((core_len, ploidy + 1, n_samples), dtype=np.float32)
                         ref_buf = np.empty((core_len, n_samples), dtype=np.uint32)
                         alt_buf = np.empty((core_len, n_samples), dtype=np.uint32)
 
                         t_hmm = time.perf_counter()
-                        for batch_res in dispatch_fn(tasks):
+                        batches = (map(_run_call_batch, tasks) if pool is None
+                                   else pool.imap_unordered(_run_call_batch, tasks, chunksize=1))
+                        for batch_res in batches:
                             for s_idx, post_core, ref_core, alt_core, states in batch_res:
                                 post_buf[:, :, s_idx] = post_core
                                 ref_buf[:, s_idx] = ref_core
@@ -1120,66 +1224,73 @@ def joint_call_cohort(
                         depth_sum += int(cell_depth.sum(dtype=np.uint64))
                         covered_cells += int(np.count_nonzero(cell_depth))
 
+                        snp_args = (core_s0, core_s1, post_buf, ref_buf, alt_buf)
+                        sv_args = ()
                         if len(variants):
                             t_sv = time.perf_counter()
                             sv_post, sv_ref, sv_alt = _call_sv_chunk(
                                 sv_sites, variants, anchors, ext_s0, priors, sv_counts_paths,
                                 sv_panel, seq_err, sv_em, sv_em_iters,
                             )
+                            sv_args = ([sv_sites[i] for i in variants], sv_post, sv_ref, sv_alt)
                             sv_s += time.perf_counter() - t_sv
-                            t_wr = time.perf_counter()
-                            writer.write_mixed_chunk(
-                                core_s0, core_s1, post_buf, ref_buf, alt_buf,
-                                [sv_sites[i] for i in variants], sv_post, sv_ref, sv_alt,
-                            )
-                            write_s += time.perf_counter() - t_wr
+
+                        t_wr = time.perf_counter()
+                        if checkpoint is not None:
+                            with checkpoint.chunk_writer(chunk_index) as sink:
+                                if sv_args:
+                                    formatter.write_snps_and_svs(sink, *snp_args, *sv_args)
+                                else:
+                                    formatter.write_snps(sink, *snp_args)
+                        elif sv_args:
+                            writer.write_mixed_chunk(*snp_args, *sv_args)
                         else:
-                            t_wr = time.perf_counter()
-                            writer.write_chunk(core_s0, core_s1, post_buf, ref_buf, alt_buf)
-                            write_s += time.perf_counter() - t_wr
-                        if ctx_path.exists():
-                            ctx_path.unlink()
+                            writer.write_chunk(*snp_args)
+                        write_s += time.perf_counter() - t_wr
+                        ctx_path.unlink()
+                        new_chunks += 1
 
-                        done_sites += core_len
-                        ch_dt = time.perf_counter() - t_ch
-                        run_dt = max(1e-6, time.perf_counter() - t_run0)
-                        rate = done_sites / run_dt
-                        eta_s = max(0, total_sites - done_sites) / rate if rate > 0 else 0.0
-                        pct = 100.0 * done_sites / max(1, total_sites)
-                        ch_rss = format_rss()
-                        logger.info(
-                            "[call] %s  chunk %d/%d  %s / %s (%5.1f%%) | %s | %s sites/s | ETA %s%s",
-                            cname,
-                            ch_i + 1,
-                            n_chunks,
-                            f"{done_sites:,}",
-                            f"{total_sites:,}",
-                            pct,
-                            format_duration(ch_dt),
-                            f"{rate:,.0f}",
-                            format_duration(eta_s),
-                            f" | {ch_rss}" if ch_rss else "",
-                        )
+                    done_sites += core_len
+                    ch_dt = time.perf_counter() - t_ch
+                    run_dt = max(1e-6, time.perf_counter() - t_run0)
+                    rate = done_sites / run_dt
+                    eta_s = max(0, total_sites - done_sites) / rate if rate > 0 else 0.0
+                    pct = 100.0 * done_sites / max(1, total_sites)
+                    ch_rss = format_rss()
                     logger.info(
-                        "[call] wrote %s (%s sites, chunks=%d%s) in %s",
-                        cname,
-                        f"{cs1 - cs0:,}",
-                        n_chunks,
-                        f", peak_sv_anchors_per_chunk={peak_anchors}" if sv_sites else "",
-                        format_duration(time.perf_counter() - t_start),
+                        "[call] %s  chunk %d/%d  %s / %s (%5.1f%%) | %s | %s sites/s | ETA %s%s%s",
+                        cname, ch_i + 1, n_chunks, f"{done_sites:,}", f"{total_sites:,}", pct,
+                        format_duration(ch_dt), f"{rate:,.0f}", format_duration(eta_s),
+                        " | reused checkpoint" if reused else "", f" | {ch_rss}" if ch_rss else "",
                     )
-                t_close = time.perf_counter()
-            write_s += time.perf_counter() - t_close
-            return Path(out_vcf_path)
+                logger.info(
+                    "[call] wrote %s (%s sites, chunks=%d%s) in %s",
+                    cname, f"{cs1 - cs0:,}", n_chunks,
+                    f", peak_sv_anchors_per_chunk={peak_anchors}" if sv_sites else "",
+                    format_duration(time.perf_counter() - t_start),
+                )
 
-        if nproc <= 1:
-            _init_call_worker(inference, read_err)
-            out_path = run_chunks(lambda tasks: [_run_call_batch(t) for t in tasks])
-        else:
-            with Pool(nproc, initializer=_init_call_worker, initargs=(inference, read_err)) as pool:
-                out_path = run_chunks(lambda tasks: pool.imap_unordered(_run_call_batch, tasks, chunksize=1))
-    finally:
-        tmp_ctx_dir.cleanup()
+            if checkpoint is not None:
+                if reused_chunks:
+                    t_reuse = time.perf_counter()
+                    reused_depth, reused_covered = _checkpoint_depth_qc(counts_paths, reuse_mask)
+                    depth_sum += reused_depth
+                    covered_cells += reused_covered
+                    reuse_s += time.perf_counter() - t_reuse
+                t_assembly = time.perf_counter()
+                out_path = checkpoint.assemble(
+                    out_vcf_path, formatter.header(contig_lengths, bool(sv_sites)),
+                    threads=compression_threads, index=True,
+                )
+                assembly_s = time.perf_counter() - t_assembly
+                logger.info(
+                    "[checkpoint] %s | reused_chunks=%d, new_chunks=%d | reuse %.3fs, new HMM/SV %.3fs, assemble %.3fs",
+                    checkpoint.path, reused_chunks, new_chunks, reuse_s, hmm_s + sv_s, assembly_s,
+                )
+            else:
+                out_path = Path(out_vcf_path)
+            t_close = time.perf_counter()
+        write_s += time.perf_counter() - t_close + assembly_s
 
     total_s = time.perf_counter() - t_start
     total_cells = max(1, total_sites * max(1, n_samples))
@@ -1245,6 +1356,17 @@ def joint_call_cohort(
             "peak_rss_mib": None if pk is None else round(pk, 2),
             "output": str(out_path),
         }
+        if checkpoint is not None:
+            call_payload["checkpoint"] = {
+                "path": str(checkpoint.path), "reused_chunks": reused_chunks, "new_chunks": new_chunks,
+                "reused_sites": int(reuse_mask.sum()),
+            }
+            call_payload["timings_s"].update(
+                checkpoint_prep=round(checkpoint_prep_s, 3),
+                checkpoint_reuse=round(reuse_s, 3),
+                new_compute=round(hmm_s + sv_s, 3),
+                checkpoint_assembly=round(assembly_s, 3),
+            )
         if summary_json is not None:
             write_summary_json(summary_json, call_payload)
         if summary_txt is not None:

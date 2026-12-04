@@ -97,6 +97,43 @@ flowchart TD
 | 从已分相 VCF（PGGB、Minigraph-Cactus）读入面板 | 已接入 CLI（`polydose panel` / [`scripts/vcf_to_panel.py`](../scripts/vcf_to_panel.py)），用苜蓿面板做了 245,743 位点 × 16 单倍型往返验证 |
 | 真实全基因组运行、真实 6× 与 8× 基准评测 | 待服务器评测 |
 
+## CLI 用法
+
+### 从分相组装构建面板
+
+~~~sh
+polydose build-panel --ref ref.fa --haps h1.fa h2.fa h3.fa h4.fa --out panel
+polydose build-panel --ref ref.fa --pafs h1=h1.paf h2=h2.paf h3=h3.paf h4=h4.paf \
+  --out panel --summary-json panel.json --summary-txt panel.txt
+~~~
+
+`--haps` 用 minimap2 将单倍型组装比对到参考。`--pafs` 读取带 `cs` 标签的已有比对。两种输入都接受 `NAME=PATH` 来指定面板列名。输出包括 `.sites.tsv` 和 `.panel.tsv`，有合格断点等位时另写 `.sv_sites.tsv` 和 `.sv_panel.tsv`。仅需 SNP 面板时可加 `--no-sv`。
+
+### 无分相面板时发现 SNP
+
+~~~sh
+polydose discover --vcf pileup.vcf.gz --out sites.tsv --summary-txt discovery.txt
+polydose discover --ref ref.fa --bams s1.bam s2.bam --out sites.tsv
+polydose discover --ref ref.fa --samplesheet samples.tsv --out sites.tsv
+polydose run --ref ref.fa --sites sites.tsv --samplesheet samples.tsv \
+  --em-mode denovo --work-dir run --out calls.vcf.gz
+~~~
+
+VCF 路径直接读取等位计数。BAM 与 FASTQ 路径调用 samtools 和 bcftools，FASTQ 先经 bwa-mem2 或 minimap2 比对。输出位点表可直接传给 `run`。
+
+### 断点续跑联合分型
+
+~~~sh
+polydose call --sites panel.sites.tsv --panel panel.panel.tsv --samplesheet samples.tsv \
+  --cache-dir cache --out calls.vcf.gz --resume --summary-json call.json
+~~~
+
+`call --resume` 使用 `<cache-dir>/call_ckpt`，`run --resume` 使用 `<work-dir>/call_ckpt`。使用相同的样本顺序、输入和推断选项重跑时，已校验的 SNP 和 SV 分块可直接复用。参数或输入不匹配时会报告检查点位置，并保留原文件。最终 VCF 原子发布，存在 `bgzip` 和 `tabix` 时生成索引。摘要记录复用块、新计算块和各段耗时。`run --resume-em` 用已有 q 矩阵继续面板拟合。
+
+### 原生束搜索与片段 EM
+
+Rust ABI 3 支持大状态空间的原生束搜索，包括 6× 和 8× 分析。`--hmm-engine auto` 或 `--hmm-engine rust` 可启用原生路径，支持片段、外部计数似然和 SV 锚点。窗口内有跨 SNP 的缓存片段观测时，`learn` 和 `run` 自动采用片段 EM。`--read-err` 设置拟合和分型的片段错配率，只有计数证据的窗口沿用位点级 EM。
+
 ## 运行日志与统计汇总
 
-所有子命令（子命令前后均可放置）均支持 `--log-level {DEBUG,INFO,WARNING,ERROR}`、`-v`/`--verbose`、`-q`/`--quiet` 与 `--log-file PATH`（如 `run_log.txt`），输出带时间戳的纯文本样本/chunk 进度、吞吐速率、ETA、分阶段耗时与峰值内存 RSS。`count`、`learn`、`call`、`run` 另支持 `--summary-txt PATH`（人可读 `.txt` 运行报告）与 `--summary-json PATH`（结构化 JSON 摘要）。
+所有子命令（子命令前后均可放置）均支持 `--log-level {DEBUG,INFO,WARNING,ERROR}`、`-v`/`--verbose`、`-q`/`--quiet` 与 `--log-file PATH`（如 `run_log.txt`），输出带时间戳的纯文本样本/chunk 进度、吞吐速率、ETA、分阶段耗时与峰值内存 RSS。`build-panel`、`count`、`learn`、`call` 和 `run` 支持 `--summary-txt PATH` 与 `--summary-json PATH`。`discover` 支持 `--summary-txt PATH`。

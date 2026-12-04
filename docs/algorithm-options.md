@@ -12,8 +12,8 @@ cargo build --locked --release --manifest-path rust_hmm/Cargo.toml
 The CLI uses the native HMM for exact SNP inference when it can load the shared library. Set
 POLYDOSE_HMM_LIB to the absolute library path when the Python package is installed away from the
 source checkout. Use --hmm-engine python for the SciPy implementation or --hmm-engine rust to require
-that the native library loads. Build ABI version 2 to use native anchor posteriors. The FASTQ SNP
-counter remains a separate kwin executable.
+that the native library loads. ABI 2 or newer provides native exact anchor posteriors. Native beam
+inference and fragment-level EM use ABI 3. The FASTQ SNP counter is the separate kwin executable.
 
 ## Large panels and high ploidy
 
@@ -22,7 +22,7 @@ haplotypes per sample and window. Use --max-panel-haps K to choose a limit, or 0
 haplotype eligible. The selection favours nonredundant local haplotypes that explain the counts
 jointly. It maps the original panel columns into each local state space.
 
-When the local state space still exceeds 15,000 states, the CLI runs a count-based beam HMM. Its
+When the local state space still exceeds 15,000 states, the CLI runs a beam HMM with fragment or count emissions. Its
 defaults keep up to 4,096 states and target 0.999 of the calculated candidate mass. Use
 --beam-max-states to choose an explicit switching threshold and capacity, and --beam-mass to
 change the target. Mass outside the candidate expansion is approximate. Retained states supply
@@ -41,11 +41,11 @@ It retains the ALT fraction and reduces the contrast of the dosage-specific like
 the ratio of capped to observed depth, accounting for potential repeat-derived reads. VCF AD and
 DP report the original counts.
 
-With fragment observations, the exact HMM uses the fragments to infer copy paths and applies the
+With fragment observations, exact and beam inference use fragments to infer copy paths and apply the
 configured count likelihood when computing the dosage posterior at each site. Depth protection
 removes each fragment observation that lands at a site above that sample's depth cap. The same
 fragment can still link its remaining normal-depth observations. Use --site-only for call or
---no-obs for run to choose counts alone. The beam HMM also uses counts alone.
+--no-obs for run to choose counts alone.
 
 With a fixed binary reference panel, use --estimate-copy-mismatch on call or run to fit the
 per-copy allele mismatch rate from SNP counts during calling. PolyDose infers the nominal
