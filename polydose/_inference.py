@@ -8,7 +8,7 @@ from typing import Sequence
 
 import numpy as np
 
-from ._hmm_rust import RustHMM, call_rust_beam, rust_abi_version, rust_available
+from ._hmm_rust import RustHMM, call_rust_beam, rust_abi_version, rust_available, rust_priors_available
 from .emission import EmissionParams, count_evidence
 from .hmm import (
     DEFAULT_READ_ERR,
@@ -22,6 +22,7 @@ from .hmm import (
     prepare_observations,
 )
 from .hmm_pruned import call_chunk_pruned
+from .model_priors import _validate_alpha
 from .panel_select import select_chunk_haplotypes
 
 EXACT_STATE_LIMIT = 15_000
@@ -76,12 +77,16 @@ class InferenceOptions:
         state_limit = min(EXACT_STATE_LIMIT, self.beam_max_states or EXACT_STATE_LIMIT)
         return num_states(h, ploidy) > state_limit
 
-    def backend(self, h: int, ploidy: int) -> str:
+    def backend(self, h: int, ploidy: int, *, with_priors: bool = False) -> str:
         if self.engine == "rust" and not rust_available():
             raise RuntimeError(
                 "Rust HMM is unavailable. Build with cargo build --release "
                 "--manifest-path rust_hmm/Cargo.toml or use --hmm-engine auto."
             )
+        if with_priors and self.engine != "python" and not rust_priors_available():
+            if self.engine == "rust":
+                raise RuntimeError("Base qualities and alpha_ibd require a Rust HMM built with the model-priors interface")
+            return "beam-python" if self.use_beam(h, ploidy) else "python"
         if self.use_beam(h, ploidy):
             if self.engine != "python" and (rust_abi_version() or 0) >= 3:
                 return "beam-rust"
@@ -134,31 +139,33 @@ class ChunkInference:
 
     def _beam(
         self, alt, depth, panel, rho, likelihoods, *, obs=None, xr=None, read_err=DEFAULT_READ_ERR,
-        state_posteriors=None, collect_em=False,
+        state_posteriors=None, collect_em=False, qual=None, alpha_ibd=None,
     ):
-        call = call_rust_beam if self.options.backend(panel.shape[1], self.ploidy) == "beam-rust" else call_chunk_pruned
+        backend = self.options.backend(panel.shape[1], self.ploidy, with_priors=qual is not None or bool(alpha_ibd))
+        call = call_rust_beam if backend == "beam-rust" else call_chunk_pruned
         return call(
             alt, depth, panel, rho, self.ploidy, seq_err=self.seq_err, unif=self.unif,
             beam_max_states=self.options.beam_capacity, beam_mass=self.options.beam_mass,
             likelihoods=likelihoods, obs=obs, xr=xr, read_err=read_err,
-            state_posteriors=state_posteriors, collect_em=collect_em,
+            state_posteriors=state_posteriors, collect_em=collect_em, qual=qual, alpha_ibd=alpha_ibd,
         )
 
     def _site_exact(
         self, alt, depth, panel, rho, likelihoods, *,
         state_posteriors: Sequence[StatePosteriors] | None = None,
+        alpha_ibd: float | None = None,
     ):
         h = panel.shape[1]
         if state_posteriors is not None and len(state_posteriors) != alt.shape[1]:
             raise ValueError("Expected one anchor mapping per sample")
-        if self.options.backend(h, self.ploidy) == "rust":
+        if self.options.backend(h, self.ploidy, with_priors=bool(alpha_ibd)) == "rust":
             anchors = tuple(state_posteriors[0]) if state_posteriors else None
             if anchors is not None and any(tuple(mapping) != anchors for mapping in state_posteriors):
                 raise ValueError("Batched anchor mappings must request the same sites in order")
             kernel = _rust_kernel(h, self.ploidy)
             result = kernel.call_site(
                 alt, depth, panel, rho, seq_err=self.seq_err, unif=self.unif, likelihoods=likelihoods,
-                anchor_sites=anchors,
+                anchor_sites=anchors, alpha_ibd=alpha_ibd,
             )
             if anchors is None:
                 return result
@@ -169,17 +176,17 @@ class ChunkInference:
         c, nt, n = _python_states(h, self.ploidy)
         return call_chunk_site(
             alt, depth, panel, rho, c, nt, n, self.ploidy, self.seq_err, self.unif,
-            likelihoods=likelihoods, state_posteriors=state_posteriors[0] if state_posteriors else None,
+            likelihoods=likelihoods, state_posteriors=state_posteriors[0] if state_posteriors else None, alpha_ibd=alpha_ibd,
         )
 
-    def _reads_exact(self, obs, alt, depth, xr, xs, rho, read_err, likelihoods, state_posteriors):
+    def _reads_exact(self, obs, alt, depth, xr, xs, rho, read_err, likelihoods, state_posteriors, *, qual=None, alpha_ibd=None):
         h = xs.shape[1]
-        if self.options.backend(h, self.ploidy) == "rust":
+        if self.options.backend(h, self.ploidy, with_priors=qual is not None or bool(alpha_ibd)) == "rust":
             anchors = tuple(state_posteriors) if state_posteriors is not None else None
             kernel = _rust_kernel(h, self.ploidy)
             result = kernel.call_reads(
                 *obs, alt, depth, xr, xs, rho, read_err=read_err, seq_err=self.seq_err, unif=self.unif,
-                likelihoods=likelihoods, anchor_sites=anchors,
+                likelihoods=likelihoods, anchor_sites=anchors, qual=qual, alpha_ibd=alpha_ibd,
             )
             if anchors is None:
                 return result
@@ -189,39 +196,50 @@ class ChunkInference:
         c, nt, n = _python_states(h, self.ploidy)
         return call_chunk_reads(
             *obs, alt, depth, xr, xs, rho, c, nt, n, self.ploidy, read_err, self.seq_err, self.unif,
-            likelihoods=likelihoods, state_posteriors=state_posteriors,
+            likelihoods=likelihoods, state_posteriors=state_posteriors, qual=qual, alpha_ibd=alpha_ibd,
         )
 
     def needs_sample_selection(self, h: int) -> bool:
         selected = self.options.panel_haps(h, self.ploidy)
         return selected < h or self.options.use_beam(selected, self.ploidy)
 
-    def call_sites(self, alt, depth, panel, rho, *, median_depth=None, state_posteriors=None):
+    def call_sites(self, alt, depth, panel, rho, *, median_depth=None, state_posteriors=None, alpha_ibd=None):
         alt, depth, likelihoods = self._count_evidence(alt, depth, median_depth)
-        return self._site_exact(alt, depth, panel, rho, likelihoods, state_posteriors=state_posteriors)
+        return self._site_exact(alt, depth, panel, rho, likelihoods, state_posteriors=state_posteriors,
+                                alpha_ibd=_validate_alpha(alpha_ibd))
 
     def call_sample(
         self, alt, depth, xr, xs, rho, *, obs: Observations | None = None, read_err=0.06,
         median_depth=None, state_posteriors: StatePosteriors | None = None,
+        qual: np.ndarray | None = None, alpha_ibd: float | None = None,
     ):
+        alpha_ibd = _validate_alpha(alpha_ibd)
+        if qual is not None and obs is None:
+            raise ValueError("qual requires fragment observations")
         raw_depth = depth
         alt, depth, likelihoods = self._count_evidence(alt, depth, median_depth)
         xs, indices = self._panel_indices(xs, alt, depth)
         if obs is not None:
+            if qual is not None:
+                obs = prepare_observations(*obs, len(alt), qual=qual)
             obs = self._guard_fragments(obs, raw_depth, depth)
+            if qual is not None:
+                obs, qual = obs[:3], obs[3]
             xr = xr if indices is None else xr[:, indices]
         if self.options.use_beam(xs.shape[1], self.ploidy):
             post = self._beam(
                 alt, depth, xs, rho, likelihoods, obs=obs, xr=xr, read_err=read_err,
-                state_posteriors=state_posteriors,
+                state_posteriors=state_posteriors, qual=qual, alpha_ibd=alpha_ibd,
             )
         elif obs is not None:
-            post = self._reads_exact(obs, alt, depth, xr, xs, rho, read_err, likelihoods, state_posteriors)
+            post = self._reads_exact(obs, alt, depth, xr, xs, rho, read_err, likelihoods, state_posteriors,
+                                     qual=qual, alpha_ibd=alpha_ibd)
         else:
             post = self._site_exact(
                 alt[:, None], depth[:, None], xs, rho,
                 None if likelihoods is None else likelihoods[:, :, None],
                 state_posteriors=None if state_posteriors is None else (state_posteriors,),
+                alpha_ibd=alpha_ibd,
             )[:, :, 0]
         if state_posteriors is not None and indices is not None:
             # Exact windows share one C and may capture many anchors in the same window.
@@ -241,60 +259,76 @@ class ChunkInference:
         keep = raw_depth[obs[1]] == depth[obs[1]]
         return obs if np.all(keep) else tuple(row[keep] for row in obs)
 
-    def _em_reads(self, obs, panel, rho, read_err):
+    def _em_reads(self, obs, panel, rho, read_err, *, qual=None, alpha_ibd=None):
         h = panel.shape[1]
-        if self.options.backend(h, self.ploidy) == "rust" and (rust_abi_version() or 0) >= 3:
-            return _rust_kernel(h, self.ploidy).em_reads(*obs, panel, rho, read_err=read_err, unif=self.unif)
+        backend = self.options.backend(h, self.ploidy, with_priors=qual is not None or bool(alpha_ibd))
+        if backend == "rust" and (rust_abi_version() or 0) >= 3:
+            return _rust_kernel(h, self.ploidy).em_reads(*obs, panel, rho, read_err=read_err, unif=self.unif,
+                                                       qual=qual, alpha_ibd=alpha_ibd)
         if self.options.engine == "rust":
             raise RuntimeError("Fragment EM requires the PolyDose Rust HMM ABI 3.")
         c, nt, n = _python_states(h, self.ploidy)
-        return em_chunk_reads(*obs, panel, rho, c, nt, n, read_err=read_err, unif=self.unif)
+        return em_chunk_reads(*obs, panel, rho, c, nt, n, read_err=read_err, unif=self.unif,
+                              qual=qual, alpha_ibd=alpha_ibd)
 
-    def _em_exact(self, alt, depth, panel, rho, likelihoods):
+    def _em_exact(self, alt, depth, panel, rho, likelihoods, *, alpha_ibd=None):
         h = panel.shape[1]
-        if self.options.backend(h, self.ploidy) == "rust":
+        if self.options.backend(h, self.ploidy, with_priors=bool(alpha_ibd)) == "rust":
             return _rust_kernel(h, self.ploidy).em_batch(
-                alt, depth, panel, rho, seq_err=self.seq_err, unif=self.unif, likelihoods=likelihoods,
+                alt, depth, panel, rho, seq_err=self.seq_err, unif=self.unif, likelihoods=likelihoods, alpha_ibd=alpha_ibd,
             )
         c, nt, n = _python_states(h, self.ploidy)
         return em_chunk_batch(
             alt, depth, panel, rho, c, nt, n, _python_membership(h, self.ploidy),
-            self.ploidy, self.seq_err, self.unif, likelihoods=likelihoods,
+            self.ploidy, self.seq_err, self.unif, likelihoods=likelihoods, alpha_ibd=alpha_ibd,
         )
 
-    def em(self, alt, depth, panel, rho, *, median_depth=None, observations=None, read_err=DEFAULT_READ_ERR):
+    def em(self, alt, depth, panel, rho, *, median_depth=None, observations=None, read_err=DEFAULT_READ_ERR, alpha_ibd=None):
+        """Collect EM counts. Per-sample observation tuples may append Phred scores."""
+        alpha_ibd = _validate_alpha(alpha_ibd)
         raw_depth = depth
         alt, depth, likelihoods = self._count_evidence(alt, depth, median_depth)
         if observations is not None:
             guarded = []
             for i, obs in enumerate(observations):
                 if obs is not None:
-                    obs = prepare_observations(*obs, len(alt))
+                    if len(obs) not in (3, 4):
+                        raise ValueError("Expected fragment, site, allele and optional qual arrays")
+                    qual = obs[3] if len(obs) == 4 else None
+                    obs = prepare_observations(*obs[:3], len(alt), qual=qual)
                     obs = self._guard_fragments(obs, raw_depth[:, i], depth[:, i])
-                    frag, site, _ = obs
-                    # Singleton observations provide counts, but no phase linkage.
-                    if not np.any((frag[1:] == frag[:-1]) & (site[1:] != site[:-1])):
+                    frag, site = obs[:2]
+                    # With scalar error, singleton fragments use count EM as before.
+                    linked = np.any((frag[1:] == frag[:-1]) & (site[1:] != site[:-1]))
+                    if not len(frag) or (qual is None and not linked):
                         obs = None
                 guarded.append(obs)
             observations = guarded if any(obs is not None for obs in guarded) else None
         if not self.needs_sample_selection(panel.shape[1]) and observations is None:
-            return self._em_exact(alt, depth, panel, rho, likelihoods)
+            return self._em_exact(alt, depth, panel, rho, likelihoods, alpha_ibd=alpha_ibd)
         num = np.zeros(panel.shape, dtype=np.float64)
         den = np.zeros_like(num)
         for i in range(alt.shape[1]):
             a, d = alt[:, i], depth[:, i]
             obs = None if observations is None else observations[i]
+            qual = None
+            if obs is not None and len(obs) == 4:
+                obs, qual = obs[:3], obs[3]
             selected, indices = self._panel_indices(panel, a, d)
             if self.options.use_beam(selected.shape[1], self.ploidy):
                 like = None if likelihoods is None else likelihoods[:, :, i]
                 _, sample_num, sample_den = self._beam(
                     a, d, selected, rho, like, obs=obs, xr=selected, read_err=read_err, collect_em=True,
+                    qual=qual, alpha_ibd=alpha_ibd,
                 )
             elif obs is not None:
-                sample_num, sample_den = self._em_reads(obs, selected, rho, read_err)
+                if qual is not None or alpha_ibd:
+                    sample_num, sample_den = self._em_reads(obs, selected, rho, read_err, qual=qual, alpha_ibd=alpha_ibd)
+                else:
+                    sample_num, sample_den = self._em_reads(obs, selected, rho, read_err)
             else:
                 like = None if likelihoods is None else likelihoods[:, :, i:i + 1]
-                sample_num, sample_den = self._em_exact(a[:, None], d[:, None], selected, rho, like)
+                sample_num, sample_den = self._em_exact(a[:, None], d[:, None], selected, rho, like, alpha_ibd=alpha_ibd)
             cols = slice(None) if indices is None else indices
             num[:, cols] += sample_num
             den[:, cols] += sample_den

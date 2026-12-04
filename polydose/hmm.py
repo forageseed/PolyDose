@@ -7,6 +7,8 @@ import math
 import numpy as np
 from scipy import sparse
 
+from .model_priors import _CopyPrior, _validate_alpha, phred_to_error
+
 DEFAULT_LAM = 1e-4
 DEFAULT_THETA = 0.05
 DEFAULT_READ_ERR = 0.06
@@ -72,8 +74,15 @@ def dosage_given_state(q_t: np.ndarray, C: np.ndarray, ploidy: int = 4) -> np.nd
     return D
 
 
-def compute_rho(pos: np.ndarray, lam: float = DEFAULT_LAM) -> np.ndarray:
-    """Compute adjacent-SNP switching probabilities along one chromosome."""
+def compute_rho(pos: np.ndarray, lam: float = DEFAULT_LAM, *, local_lam: np.ndarray | None = None) -> np.ndarray:
+    """Compute switching probabilities, with an optional incoming rate per SNP."""
+    if local_lam is not None:
+        local = np.asarray(local_lam, dtype=np.float64)
+        if local.shape != (len(pos),) or not np.all(np.isfinite(local) & (local >= 0)):
+            raise ValueError("local_lam must contain one finite, nonnegative rate per SNP")
+        rho = np.zeros(len(pos), dtype=np.float32)
+        rho[1:] = -np.expm1(-local[1:] * np.maximum(np.diff(pos), 0))
+        return rho
     if len(pos) == 0:
         return np.empty(0, dtype=np.float32)
     diffs = np.maximum(np.diff(pos), 0)
@@ -164,6 +173,22 @@ def _dosage_freq_logs(ploidy: int, seq_err: float) -> tuple[np.ndarray, np.ndarr
     return np.log(f), np.log(1.0 - f)
 
 
+def _initial_prior(states, haps, alpha_ibd):
+    alpha = _validate_alpha(alpha_ibd)
+    if alpha == 0.0 or haps == 1 or states.shape[1] == 1:
+        return None
+    return _CopyPrior(haps, states.shape[1], alpha).weights(states).astype(np.float32)
+
+
+def _jump(values, unif, size, prior, forward):
+    if prior is None:
+        return unif * values.sum(0) / size
+    if forward:
+        shape = (size,) if values.ndim == 1 else (size, 1)
+        return (unif * values.sum(0)) * prior.reshape(shape)
+    return unif * (prior @ values)
+
+
 def em_chunk_batch(
     alt: np.ndarray,
     depth: np.ndarray,
@@ -178,11 +203,13 @@ def em_chunk_batch(
     unif: float = DEFAULT_UNIF,
     *,
     likelihoods: np.ndarray | None = None,
+    alpha_ibd: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Run forward-backward on one chunk x sample batch and return (num, den) EM sufficient statistics."""
     sc, b = alt.shape
     kst = len(C)
     k = q_chunk.shape[1]
+    prior = _initial_prior(C, k, alpha_ibd)
     lf, l1f = _dosage_freq_logs(ploidy, seq_err)
 
     def lik(t: int) -> np.ndarray:
@@ -197,10 +224,10 @@ def em_chunk_batch(
     for t in range(sc):
         E = dosage_given_state(q_chunk[t], C, ploidy) @ lik(t)
         if prev is None:
-            x = E / kst
+            x = E / kst if prior is None else E * prior[:, None]
         else:
             r_ = float(rho_chunk[t])
-            mix = (1.0 - r_) * prev + r_ * ((1.0 - unif) * (NT @ prev) + unif * prev.sum(0) / kst)
+            mix = (1.0 - r_) * prev + r_ * ((1.0 - unif) * (NT @ prev) + _jump(prev, unif, kst, prior, True))
             x = E * mix
         x /= np.maximum(x.sum(0, keepdims=True), 1e-30)
         alpha[t] = x
@@ -224,16 +251,20 @@ def em_chunk_batch(
         if t > 0:
             r_ = float(rho_chunk[t])
             y = E * beta
-            beta = (1.0 - r_) * y + r_ * ((1.0 - unif) * (N @ y) + unif * y.sum(0) / kst)
+            beta = (1.0 - r_) * y + r_ * ((1.0 - unif) * (N @ y) + _jump(y, unif, kst, prior, False))
             beta /= np.maximum(beta.sum(0, keepdims=True), 1e-30)
     return num, den
 
 
-def prepare_observations(obs_frag, obs_site_local, obs_allele, sites):
+def prepare_observations(obs_frag, obs_site_local, obs_allele, sites, *, qual=None):
     """Validate and group observations in fragment and local SNP order."""
     frag, loc, allele = map(np.asarray, (obs_frag, obs_site_local, obs_allele))
     if frag.ndim != 1 or not (frag.shape == loc.shape == allele.shape):
         raise ValueError("Observation arrays must be one-dimensional and have matching lengths")
+    if qual is not None:
+        qual = np.asarray(qual)
+        if qual.shape != frag.shape:
+            raise ValueError("qual must contain one Phred score per observation")
     if frag.size > 0 and (
         not np.issubdtype(frag.dtype, np.integer) or not np.issubdtype(loc.dtype, np.integer)
         or np.any(frag < 0) or np.any(loc < 0) or np.any(loc >= sites) or np.any((allele != 0) & (allele != 1))
@@ -247,11 +278,13 @@ def prepare_observations(obs_frag, obs_site_local, obs_allele, sites):
     ):
         order = np.lexsort((loc, frag))
         frag, loc, allele = frag[order], loc[order], allele[order]
-    return frag, loc, allele
+        if qual is not None:
+            qual = qual[order]
+    return (frag, loc, allele) if qual is None else (frag, loc, allele, qual)
 
 
 
-def _fragment_likelihoods(obs_frag, obs_site, obs_allele, q, read_err):
+def _fragment_likelihoods(obs_frag, obs_site, obs_allele, q, read_err, *, errors=None):
     """Return fragment offsets, observation counts, midpoint anchors, and log likelihoods."""
     if not len(obs_frag):
         empty = np.empty(0, dtype=np.intp)
@@ -261,6 +294,8 @@ def _fragment_likelihoods(obs_frag, obs_site, obs_allele, q, read_err):
     anchors = obs_site[starts + sizes // 2]
     copied = q[obs_site]
     p = np.where(obs_allele[:, None] == 1, copied, 1.0 - copied)
+    if errors is not None:
+        read_err = errors[:, None]
     lp = np.log(np.maximum(p * (1.0 - read_err) + (1.0 - p) * read_err, 1e-30))
     return starts, sizes, anchors, np.add.reduceat(lp.astype(np.float32), starts, axis=0)
 
@@ -278,18 +313,19 @@ def _fragment_emissions(sites, states, anchors, log_prob):
     return np.exp(logE, out=logE)
 
 
-def _smooth_fragment_states(emissions, rho, NT, N, unif):
+def _smooth_fragment_states(emissions, rho, NT, N, unif, prior=None):
     """Yield normalized smoothed copy-state weights from the last SNP to the first."""
     sites, k = emissions.shape
     alpha = np.empty_like(emissions)
-    prev = np.full(k, 1.0 / k, dtype=np.float32)
+    prev = np.full(k, 1.0 / k, dtype=np.float32) if prior is None else prior
     for t, emission in enumerate(emissions):
         switch = float(rho[t]) if t else 0.0
-        x = emission * ((1.0 - switch) * prev + switch * ((1.0 - unif) * (NT @ prev) + unif * prev.sum() / k))
+        prediction = (1.0 - switch) * prev + switch * ((1.0 - unif) * (NT @ prev) + _jump(prev, unif, k, prior, True))
+        x = emission * prediction
         total = float(x.sum())
         if total == 0.0:
             emissions[t] = 1.0
-            x = (1.0 - switch) * prev + switch * ((1.0 - unif) * (NT @ prev) + unif * prev.sum() / k)
+            x = prediction
             total = float(x.sum())
         x /= total
         alpha[t] = x
@@ -304,7 +340,7 @@ def _smooth_fragment_states(emissions, rho, NT, N, unif):
         if t:
             switch = float(rho[t])
             y = emissions[t] * beta
-            beta = (1.0 - switch) * y + switch * ((1.0 - unif) * (N @ y) + unif * y.sum() / k)
+            beta = (1.0 - switch) * y + switch * ((1.0 - unif) * (N @ y) + _jump(y, unif, k, prior, False))
             total = float(beta.sum())
             if total > 0.0:
                 beta /= total
@@ -312,7 +348,7 @@ def _smooth_fragment_states(emissions, rho, NT, N, unif):
                 beta.fill(1.0 / k)
 
 
-def _fragment_em_at(q, observations, starts, sizes, fragments, relative, states, gamma, read_err, num, den):
+def _fragment_em_at(q, observations, starts, sizes, fragments, relative, states, gamma, read_err, num, den, *, errors=None):
     """Accumulate latent haplotype and true-allele responsibilities for anchored fragments."""
     obs_site, obs_allele = observations
     haps = q.shape[1]
@@ -325,11 +361,12 @@ def _fragment_em_at(q, observations, starts, sizes, fragments, relative, states,
             states.ravel(), weights=(weights[:, None] * copies).ravel(), minlength=haps,
         )
         start = starts[fragment]
-        rows = slice(start, start + sizes[fragment])
-        for t, allele in zip(obs_site[rows], obs_allele[rows]):
+        for i in range(start, start + sizes[fragment]):
+            t, allele = obs_site[i], obs_allele[i]
+            error = read_err if errors is None else float(errors[i])
             q_alt = q[t].astype(np.float64)
-            alt_given = q_alt * (1.0 - read_err if allele else read_err)
-            ref_given = (1.0 - q_alt) * (read_err if allele else 1.0 - read_err)
+            alt_given = q_alt * (1.0 - error if allele else error)
+            ref_given = (1.0 - q_alt) * (error if allele else 1.0 - error)
             scale = alt_given + ref_given
             num[t] += responsibility * np.divide(alt_given, scale, out=q_alt, where=scale > 0)
             den[t] += responsibility
@@ -347,10 +384,15 @@ def em_chunk_reads(
     *,
     read_err: float = DEFAULT_READ_ERR,
     unif: float = DEFAULT_UNIF,
+    qual: np.ndarray | None = None,
+    alpha_ibd: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return expected ALT and total counts from latent fragment origins and alleles."""
-    obs_frag, obs_site_local, obs_allele = prepare_observations(obs_frag, obs_site_local, obs_allele, len(q))
-    starts, sizes, anchors, log_prob = _fragment_likelihoods(obs_frag, obs_site_local, obs_allele, q, read_err)
+    obs = prepare_observations(obs_frag, obs_site_local, obs_allele, len(q), qual=qual)
+    obs_frag, obs_site_local, obs_allele = obs[:3]
+    errors = phred_to_error(obs[3]).astype(np.float32) if qual is not None else None
+    prior = _initial_prior(C, q.shape[1], alpha_ibd)
+    starts, sizes, anchors, log_prob = _fragment_likelihoods(obs_frag, obs_site_local, obs_allele, q, read_err, errors=errors)
     num = np.zeros(q.shape, dtype=np.float64)
     den = np.zeros_like(num)
     if not len(starts):
@@ -359,10 +401,10 @@ def em_chunk_reads(
     relative = np.exp(log_prob - log_prob.max(1, keepdims=True))
     order = np.argsort(anchors, kind="stable")
     bounds = np.searchsorted(anchors[order], np.arange(len(q) + 1))
-    for t, gamma in _smooth_fragment_states(emissions, rho, NT, N, unif):
+    for t, gamma in _smooth_fragment_states(emissions, rho, NT, N, unif, prior):
         _fragment_em_at(
             q, (obs_site_local, obs_allele), starts, sizes, order[bounds[t] : bounds[t + 1]],
-            relative, C, gamma, read_err, num, den,
+            relative, C, gamma, read_err, num, den, errors=errors,
         )
     return num, den
 
@@ -386,15 +428,22 @@ def call_chunk_reads(
     *,
     likelihoods: np.ndarray | None = None,
     state_posteriors: dict[int, tuple[np.ndarray, np.ndarray] | None] | None = None,
+    qual: np.ndarray | None = None,
+    alpha_ibd: float | None = None,
 ) -> np.ndarray:
     """Smooth copy states from fragments and condition site dosage on the counts."""
-    _, _, anchors, log_prob = _fragment_likelihoods(
-        obs_frag, obs_site_local, obs_allele, Xr_chunk, read_err,
-    )
+    errors = None
+    if qual is not None:
+        obs_frag, obs_site_local, obs_allele, qual = prepare_observations(
+            obs_frag, obs_site_local, obs_allele, len(Xr_chunk), qual=qual,
+        )
+        errors = phred_to_error(qual).astype(np.float32)
+    _, _, anchors, log_prob = _fragment_likelihoods(obs_frag, obs_site_local, obs_allele, Xr_chunk, read_err, errors=errors)
     emissions = _fragment_emissions(len(Xr_chunk), C, anchors, log_prob)
+    prior = _initial_prior(C, Xr_chunk.shape[1], alpha_ibd)
     lf, l1f = _dosage_freq_logs(ploidy, seq_err)
     post = np.empty((len(Xs_chunk), ploidy + 1), dtype=np.float32)
-    for t, g in _smooth_fragment_states(emissions, rho_chunk, NT, N, unif):
+    for t, g in _smooth_fragment_states(emissions, rho_chunk, NT, N, unif, prior):
         if state_posteriors is not None and t in state_posteriors:
             state_posteriors[t] = (C, g)
         if likelihoods is None:
@@ -426,12 +475,14 @@ def call_chunk_site(
     *,
     likelihoods: np.ndarray | None = None,
     state_posteriors: dict[int, tuple[np.ndarray, np.ndarray] | None] | None = None,
+    alpha_ibd: float | None = None,
 ) -> np.ndarray:
     """Run site-level polyploid Li-Stephens HMM on a batch of samples; returns (Sc, ploidy+1, B) posterior."""
     sc, b = alt.shape
     if state_posteriors is not None and b != 1:
         raise ValueError("Requesting state posteriors requires a single sample")
     kst = len(C)
+    prior = _initial_prior(C, Xs_chunk.shape[1], alpha_ibd)
     lf, l1f = _dosage_freq_logs(ploidy, seq_err)
 
     def lik(t: int) -> np.ndarray:
@@ -446,10 +497,10 @@ def call_chunk_site(
     for t in range(sc):
         E = dosage_given_state(Xs_chunk[t], C, ploidy) @ lik(t)
         if prev is None:
-            x = E / kst
+            x = E / kst if prior is None else E * prior[:, None]
         else:
             r_ = float(rho_chunk[t])
-            x = E * ((1.0 - r_) * prev + r_ * ((1.0 - unif) * (NT @ prev) + unif * prev.sum(0) / kst))
+            x = E * ((1.0 - r_) * prev + r_ * ((1.0 - unif) * (NT @ prev) + _jump(prev, unif, kst, prior, True)))
         x /= np.maximum(x.sum(0, keepdims=True), 1e-30)
         alpha[t] = x
         prev = x
@@ -469,6 +520,6 @@ def call_chunk_site(
         if t > 0:
             r_ = float(rho_chunk[t])
             y = E * beta
-            beta = (1.0 - r_) * y + r_ * ((1.0 - unif) * (N @ y) + unif * y.sum(0) / kst)
+            beta = (1.0 - r_) * y + r_ * ((1.0 - unif) * (N @ y) + _jump(y, unif, kst, prior, False))
             beta /= np.maximum(beta.sum(0, keepdims=True), 1e-30)
     return post

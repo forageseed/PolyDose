@@ -271,7 +271,10 @@ pub struct Reads {
 }
 
 impl Reads {
-    pub fn new(haps: usize, q: &[f32], obs_ids: &[u64], sites: &[u64], alleles: &[u8], read_err: f32) -> Self {
+    pub fn new(
+        haps: usize, q: &[f32], obs_ids: &[u64], sites: &[u64], alleles: &[u8], read_err: f32,
+        errors: Option<&[f32]>,
+    ) -> Self {
         let mut fragments: Vec<Vec<Fragment>> = (0..q.len() / haps).map(|_| Vec::new()).collect();
         let mut start = 0;
         while start < obs_ids.len() {
@@ -281,10 +284,11 @@ impl Reads {
             }
             let mut log_prob = vec![0.0; haps];
             for i in start..end {
+                let error = errors.map_or(read_err, |e| e[i]);
                 let row = &q[sites[i] as usize * haps..][..haps];
                 for (log, &alt_prob) in log_prob.iter_mut().zip(row) {
                     let p = if alleles[i] == 1 { alt_prob } else { 1.0 - alt_prob };
-                    *log += (p * (1.0 - read_err) + (1.0 - p) * read_err).max(FLOOR).ln();
+                    *log += (p * (1.0 - error) + (1.0 - p) * error).max(FLOOR).ln();
                 }
             }
             let max = log_prob.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -329,13 +333,14 @@ pub struct ReadEm<'a> {
     pub sites: &'a [u64],
     pub alleles: &'a [u8],
     pub read_err: f32,
+    pub errors: Option<&'a [f32]>,
 }
 
 impl ReadEm<'_> {
     pub fn add_fragment(&self, fragment: &Fragment, q: &[f32], weights: &[f64], stat: &mut [[f64; 2]]) {
         let haps = weights.len();
-        let error = f64::from(self.read_err);
         for i in fragment.observations.clone() {
+            let error = f64::from(self.errors.map_or(self.read_err, |e| e[i]));
             let start = self.sites[i] as usize * haps;
             let (like_alt, like_ref) = if self.alleles[i] == 1 {
                 (1.0 - error, error)
@@ -351,6 +356,71 @@ impl ReadEm<'_> {
                 stat[start + h][1] += weights[h];
             }
         }
+    }
+}
+
+/// Uniform multiset background with an optional mixture of single-pair and
+/// fully paired copy states. Weights are normalized over the full state space.
+pub struct CopyPrior {
+    ordinary: f64,
+    pair_scale: f64,
+    paired: f64,
+    ploidy: usize,
+    units: usize,
+}
+
+impl CopyPrior {
+    pub fn new(haps: usize, ploidy: usize, alpha: f64) -> Option<Self> {
+        assert!((0.0..1.0).contains(&alpha));
+        if alpha == 0.0 || haps == 1 || ploidy < 2 {
+            return None;
+        }
+        let uniform = |copies| (1..=copies).map(|i| i as f64 / (haps - 1 + i) as f64).product::<f64>();
+        let units = ploidy.div_ceil(2);
+        let background = uniform(ploidy);
+        let pairs = (ploidy * (ploidy - 1) / 2) as f64;
+        let collision = 2.0 / (haps as f64 + 1.0);
+        Some(Self {
+            ordinary: (1.0 - alpha) * background,
+            pair_scale: 0.5 * alpha * background / (pairs * collision),
+            paired: 0.5 * alpha * uniform(units),
+            ploidy,
+            units,
+        })
+    }
+
+    pub fn weight(&self, copies: impl Iterator<Item = usize>) -> f64 {
+        let mut previous = usize::MAX;
+        let mut run = 0;
+        let mut pairs = 0;
+        let mut odds = 0;
+        let mut singleton_choices = 0;
+        for hap in copies.chain(std::iter::once(usize::MAX)) {
+            if hap == previous {
+                pairs += run;
+                run += 1;
+            } else {
+                let odd = run % 2;
+                odds += odd;
+                singleton_choices += odd * (run / 2 + 1);
+                run = 1;
+            }
+            previous = hap;
+        }
+        let ordinary = self.ordinary + self.pair_scale * pairs as f64;
+        if odds != self.ploidy % 2 {
+            ordinary
+        } else if odds == 0 {
+            ordinary + self.paired
+        } else {
+            ordinary + self.paired * singleton_choices as f64 / self.units as f64
+        }
+    }
+
+    pub fn exact(model: &Model, alpha: f64) -> Option<Vec<f32>> {
+        Self::new(model.haps, model.ploidy, alpha).map(|prior| {
+            model.states.chunks_exact(model.ploidy).map(|row| prior.weight(row.iter().copied()) as f32).collect()
+        })
     }
 }
 
@@ -375,6 +445,7 @@ struct Pass<'a> {
     batch: usize,
     sample: usize,
     unif: f32,
+    prior: Option<&'a [f32]>,
     mode: Mode<'a>,
     prev: Vec<f32>,
     beta: Vec<f32>,
@@ -418,6 +489,38 @@ fn normalize_product(left: &[f32], right: &[f32], out: &mut [f32]) -> bool {
     true
 }
 
+fn transition(
+    model: &Model, values: &[f32], out: &mut [f32], weighted: &mut [f64], margins: &mut [f64],
+    rho: f32, unif: f32, forward: bool, prior: Option<&[f32]>,
+) {
+    let Some(prior) = prior.filter(|_| rho > 0.0 && unif > 0.0) else {
+        model.transition(values, out, weighted, margins, rho, unif, forward);
+        return;
+    };
+    // Split the existing one-copy kernel and the prior reset into two
+    // stochastic kernels. This avoids subtracting a uniform f32 jump from
+    // small probabilities when alpha is large.
+    if unif < 1.0 {
+        model.transition(values, out, weighted, margins, rho, 0.0, forward);
+    } else {
+        out.fill(0.0);
+    }
+    let retain = 1.0 - f64::from(unif);
+    let stay = f64::from(unif) * (1.0 - f64::from(rho));
+    let jump = f64::from(unif) * f64::from(rho);
+    if forward {
+        let mass = values.iter().map(|&value| f64::from(value)).sum::<f64>() * jump;
+        for ((out, &value), &weight) in out.iter_mut().zip(values).zip(prior) {
+            *out = (retain * f64::from(*out) + stay * f64::from(value) + mass * f64::from(weight)) as f32;
+        }
+    } else {
+        let mass = dot_precise(prior, values) * jump;
+        for (out, &value) in out.iter_mut().zip(values) {
+            *out = (retain * f64::from(*out) + stay * f64::from(value) + mass) as f32;
+        }
+    }
+}
+
 impl Pass<'_> {
     fn forward(&mut self, t: usize, emissions: &mut [f32]) -> bool {
         let model = self.panel.model;
@@ -436,8 +539,8 @@ impl Pass<'_> {
             ),
         }
         let rho = if t == 0 { 0.0 } else { self.rho[t] };
-        model.transition(
-            &self.prev, &mut self.scratch, &mut self.weighted, &mut self.margins, rho, self.unif, true,
+        transition(
+            model, &self.prev, &mut self.scratch, &mut self.weighted, &mut self.margins, rho, self.unif, true, self.prior,
         );
         for ((value, &prediction), &likelihood) in self.prev.iter_mut().zip(&self.scratch).zip(emissions.iter()) {
             *value = prediction * likelihood;
@@ -474,8 +577,9 @@ impl Pass<'_> {
         {
             self.scratch.copy_from_slice(&self.beta);
         }
-        self.panel.model.transition(
-            &self.scratch, &mut self.beta, &mut self.weighted, &mut self.margins, self.rho[t], self.unif, false,
+        transition(
+            self.panel.model, &self.scratch, &mut self.beta, &mut self.weighted, &mut self.margins,
+            self.rho[t], self.unif, false, self.prior,
         );
         normalize(&mut self.beta);
     }
@@ -587,6 +691,7 @@ pub fn run_sample(
     mode: Mode<'_>,
     anchor_sites: &[usize],
     anchor_post: &mut [f32],
+    prior: Option<&[f32]>,
 ) -> Output {
     let model = panel.model;
     let states = model.len();
@@ -607,8 +712,9 @@ pub fn run_sample(
         batch,
         sample,
         unif,
+        prior,
         mode,
-        prev: vec![uniform; states],
+        prev: prior.map_or_else(|| vec![uniform; states], <[f32]>::to_vec),
         beta: vec![uniform; states],
         scratch: vec![0.0; states],
         weighted: vec![0.0; states],
@@ -641,7 +747,11 @@ pub fn run_sample(
         let start = block * span;
         let block_sites = span.min(sites - start);
         if block == 0 {
-            pass.prev.fill(uniform);
+            if let Some(prior) = prior {
+                pass.prev.copy_from_slice(prior);
+            } else {
+                pass.prev.fill(uniform);
+            }
         } else {
             pass.prev.copy_from_slice(&checkpoints[(block - 1) * states..block * states]);
         }
@@ -668,4 +778,26 @@ pub fn run_sample(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CopyPrior, Model};
+
+    #[test]
+    fn paired_prior_boosts_balanced_repeated_states() {
+        let model = Model::new(2, 4);
+        let weights = CopyPrior::exact(&model, 0.6).unwrap();
+        // With two haplotypes, the three fully paired multisets have dosage
+        // 0, 2 and 4. The one-pair component gives them different weights.
+        let expected = [0.27, 0.125, 0.21, 0.125, 0.27];
+        for (&actual, expected) in weights.iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-7, "{actual} != {expected}");
+        }
+        for p in [3, 5, 6] {
+            let model = Model::new(5, p);
+            let weights = CopyPrior::exact(&model, 0.75).unwrap();
+            assert!((weights.iter().map(|&v| f64::from(v)).sum::<f64>() - 1.0).abs() < 1e-7);
+        }
+    }
 }

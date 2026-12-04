@@ -10,6 +10,7 @@ import numpy as np
 from scipy.special import xlogy
 
 from .hmm import DEFAULT_READ_ERR, _fragment_em_at, _fragment_likelihoods, prepare_observations
+from .model_priors import _CopyPrior, _validate_alpha, phred_to_error
 from .panel_select import _fit_copy_state, _window_geometry
 
 _MIN_LIKELIHOOD = np.finfo(np.float64).tiny
@@ -143,7 +144,8 @@ def _jump_proposals(
 
 
 def _predict(
-    previous: _Frame, codec: _StateCodec, switch: float, unif: float, total: int, proposals: np.ndarray
+    previous: _Frame, codec: _StateCodec, switch: float, unif: float, total: int, proposals: np.ndarray,
+    prior: _CopyPrior | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     if switch == 0.0 or codec.h == 1:
         return previous.codes, previous.alpha
@@ -168,13 +170,16 @@ def _predict(
     neighbor_mass[source] -= previous.alpha / (codec.h - 1)
     predict = local_switch * np.maximum(neighbor_mass, 0.0)
     predict[source] += (1.0 - switch) * previous.alpha
-    predict += switch * unif / total
+    if prior is None:
+        predict += switch * unif / total
+    elif unif > 0.0:
+        predict += switch * unif * prior.weights(codec.unpack(candidate))
     return candidate, predict
 
 
 def _backward(
     codes: np.ndarray, later: np.ndarray, y: np.ndarray, codec: _StateCodec,
-    switch: float, unif: float, total: int,
+    switch: float, unif: float, total: int, prior: _CopyPrior | None = None,
 ) -> np.ndarray:
     at, present = _find(later, codes)
     stay = np.where(present, y[at], 0.0)
@@ -188,7 +193,10 @@ def _backward(
     neighbor = np.bincount(source, weights=np.where(present, group_mass[at], 0.0))
     neighbor -= distinct * stay
     local = np.maximum(neighbor, 0.0) / (distinct * (codec.h - 1))
-    beta = (1.0 - switch) * stay + switch * ((1.0 - unif) * local + unif * y.sum() / total)
+    jump = unif * y.sum() / total
+    if prior is not None and unif > 0.0:
+        jump = unif * (prior.weights(codec.unpack(later)) @ y)
+    beta = (1.0 - switch) * stay + switch * ((1.0 - unif) * local + jump)
     return _normalize(beta)
 
 
@@ -293,11 +301,13 @@ def call_chunk_pruned(
     stats: dict | None = None,
     state_posteriors: dict[int, tuple[np.ndarray, np.ndarray] | None] | None = None,
     collect_em: bool = False,
+    qual: np.ndarray | None = None,
+    alpha_ibd: float | None = None,
 ) -> np.ndarray | tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Smooth dosage on a sequence of retained multiset states.
 
     Given a partial beam, one-copy moves to all its neighbours are considered.
-    A uniform jump assigns the exact per-state transition weight to considered
+    A jump assigns the exact prior mass to considered
     states, including guided proposals, without enumerating the full graph.
     Beam mass is measured relative to the states considered at that site. With
     a restrictive beam, the omitted mass and paths make this an approximation.
@@ -321,6 +331,10 @@ def call_chunk_pruned(
         raise ValueError("xs and rho must contain probabilities in [0,1]")
 
     s, h = q.shape
+    alpha = _validate_alpha(alpha_ibd)
+    prior = _CopyPrior(h, ploidy, alpha) if alpha > 0.0 and h > 1 and ploidy > 1 else None
+    if qual is not None and obs is None:
+        raise ValueError("qual requires fragment observations")
     if state_posteriors is not None and any(not 0 <= t < s for t in state_posteriors):
         raise ValueError("state_posterior keys must be valid local site indices")
     if likelihoods is None:
@@ -341,13 +355,15 @@ def call_chunk_pruned(
         return (posterior, num, den) if collect_em else posterior
 
     if obs is not None:
-        frag, loc, allele = prepare_observations(*obs, s)
+        ordered = prepare_observations(*obs, s, qual=qual)
+        frag, loc, allele = ordered[:3]
+        errors = phred_to_error(ordered[3]).astype(np.float32) if qual is not None else None
         read_panel = np.asarray(xs if xr is None else xr, dtype=np.float32)
         if read_panel.shape != q.shape or not np.all((read_panel >= 0.0) & (read_panel <= 1.0)):
             raise ValueError("xr must match xs and contain probabilities in [0,1]")
         if not 0.0 <= read_err <= 1.0:
             raise ValueError("read_err must be in [0,1]")
-        starts_read, sizes, anchors, log_prob = _fragment_likelihoods(frag, loc, allele, read_panel, read_err)
+        starts_read, sizes, anchors, log_prob = _fragment_likelihoods(frag, loc, allele, read_panel, read_err, errors=errors)
         relative = np.exp(log_prob - log_prob.max(1, keepdims=True)).astype(np.float64)
         read_order = np.argsort(anchors, kind="stable")
         bounds = np.searchsorted(anchors[read_order], np.arange(s + 1))
@@ -361,14 +377,18 @@ def call_chunk_pruned(
     else:
         initial = _warm_seeds(codec, q, alt, depth, capacity)
         proposals = _jump_proposals(codec, q, alt, depth) if unif > 0.0 else [initial]
+        if prior is not None:
+            diagonal = codec.pack(np.broadcast_to(codec.haps[:, None], (h, ploidy)))
+            initial = np.union1d(initial, diagonal)
+            proposals = [np.union1d(guide, diagonal) for guide in proposals]
 
     def step(t: int, previous: _Frame | None) -> tuple[_Frame, int, float]:
         if previous is None:
             codes = initial
-            predict = np.ones(len(initial), dtype=np.float64) / total
+            predict = np.ones(len(initial), dtype=np.float64) / total if prior is None else prior.weights(codec.unpack(codes))
         else:
             guide = proposals[min(t // _GUIDE_WIDTH, len(proposals) - 1)]
-            codes, predict = _predict(previous, codec, switch[t], unif, total, guide)
+            codes, predict = _predict(previous, codec, switch[t], unif, total, guide, prior)
         states = codec.unpack(codes)
         if obs is None:
             emission = _Dosage(q[t], likelihood[t], ploidy).evaluate(states)
@@ -415,7 +435,7 @@ def call_chunk_pruned(
             if later is None:
                 beta = np.ones(len(frame.codes), dtype=np.float64)
             else:
-                beta = _backward(frame.codes, later.codes, later.emission * beta, codec, switch[t + 1], unif, total)
+                beta = _backward(frame.codes, later.codes, later.emission * beta, codec, switch[t + 1], unif, total, prior)
             gamma = _normalize(frame.alpha * beta)
             states = codec.unpack(frame.codes)
             posterior[t] = _Dosage(q[t], likelihood[t], ploidy).posterior(states, gamma)
@@ -424,7 +444,7 @@ def call_chunk_pruned(
             if num is not None and obs is not None:
                 _fragment_em_at(
                     read_panel, (loc, allele), starts_read, sizes, read_order[bounds[t] : bounds[t + 1]],
-                    relative, states, gamma, read_err, num, den,
+                    relative, states, gamma, read_err, num, den, errors=errors,
                 )
             elif num is not None:
                 hap = np.bincount(states.ravel(), weights=np.repeat(gamma, ploidy), minlength=h) / ploidy
