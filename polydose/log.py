@@ -312,6 +312,23 @@ def format_summary_txt(payload: dict[str, Any]) -> str:
         if qc_lines:
             lines.extend(["", "[Data Quality]", *qc_lines])
 
+    dynamic = payload.get("dynamic_panel")
+    if isinstance(dynamic, dict):
+        lines.extend([
+            "", "[Dynamic Panel]",
+            _kv("Donors", dynamic["donors"]),
+            _kv("Window / Base Slots", f"{dynamic['max_panel_haps']} / {dynamic['reserve_base_haps']}"),
+            _kv("Base Training Sources", dynamic["base_sources"] if dynamic["base_sources_declared"] else "undeclared"),
+        ])
+        for stage in dynamic["rounds"]:
+            lines.append(_kv(
+                f"Pass {stage['round']}",
+                f"{stage['seconds']:.3f}s, candidates {stage['candidate_haps_min']}–{stage['candidate_haps_max']}, "
+                f"uncovered {100 * stage['uncovered_fraction']:.2f}%, "
+                f"{stage['audited_target_windows']} audited target windows, {stage['audited_columns']} audited columns, "
+                f"{stage['leakage']} LOO leaks",
+            ))
+
     checkpoint = payload.get("checkpoint")
     if isinstance(checkpoint, dict):
         lines.extend([

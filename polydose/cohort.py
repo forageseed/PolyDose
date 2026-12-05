@@ -40,6 +40,7 @@ from .hmm import (
     num_states,
     prepare_panel_arrays,
 )
+from .iterative_panel import PhasingOptions, iterative_dynamic_call
 from .kwin_runner import import_counts_file, obs_has_quality, sample_cache_paths, scan_cohort_fastq
 from .log import format_duration, format_rss, get_logger, peak_rss_mib, write_summary_json, write_summary_txt
 from .model_priors import _validate_alpha, estimate_alpha_ibd, estimate_local_lam_from_panel, load_genetic_map_rho
@@ -1094,6 +1095,210 @@ def _collapsed_chunk_mask(counts_paths, lo, hi, depth_medians, ploidy):
         qc = compute_cohort_site_qc((depth[rows] - alt[rows], alt[rows]), depth_medians, ploidy=ploidy)
         mask[rows] = qc.collapsed_repeat
     return mask
+
+
+@dataclasses.dataclass(frozen=True)
+class DynamicPanelOptions:
+    """Options shared by the opt-in call and run routes."""
+
+    iterations: int = 2
+    coarse_k: int = 48
+    max_panel_haps: int = 16
+    reserve_base_haps: int = 0
+    near_hamming: float = 0.0
+    phasing: PhasingOptions = PhasingOptions()
+    donor_ids: tuple[str, ...] | None = None
+    base_source_ids: tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if self.iterations < 1:
+            raise ValueError("--panel-iterations must be positive")
+        if not 1 <= self.max_panel_haps <= self.coarse_k:
+            raise ValueError("Dynamic calling needs 1 <= --max-panel-haps <= --panel-coarse-k")
+        if not 0 <= self.reserve_base_haps <= self.max_panel_haps:
+            raise ValueError("--reserve-base-haps must be between zero and --max-panel-haps")
+        if not 0 <= self.near_hamming < 1:
+            raise ValueError("--panel-near-hamming must be in [0, 1)")
+
+
+def _dynamic_chromosome_counts(paths, lo, hi, total_sites):
+    """Load chromosome-aligned AD while retaining raw values for the VCF."""
+    ref = np.empty((hi - lo, len(paths)), dtype=np.int64)
+    alt = np.empty_like(ref)
+    for j, path in enumerate(paths):
+        with np.load(path, allow_pickle=False) as counts:
+            for key, matrix in (("ref", ref), ("alt", alt)):
+                column = counts[key]
+                if column.shape != (total_sites,) or not np.issubdtype(column.dtype, np.integer):
+                    raise ValueError(f"{path} needs integer {key} counts aligned to all {total_sites} sites")
+                values = column[lo:hi]
+                if np.any((values < 0) | (values > np.iinfo(np.uint32).max)):
+                    raise ValueError(f"{path} contains invalid {key} counts")
+                matrix[:, j] = values
+    return ref, alt
+
+
+def _dynamic_round_summary(totals, result, sample_names, width):
+    if tuple(audit.target_sample_id for audit in result.selections) != sample_names:
+        raise AssertionError("Dynamic-panel audit does not follow VCF sample order")
+    totals["seconds"] += result.seconds
+    totals["candidate_haps_min"] = min(totals["candidate_haps_min"], result.panel_haplotypes)
+    totals["candidate_haps_max"] = max(totals["candidate_haps_max"], result.panel_haplotypes)
+    totals["target_cells"] += width * len(sample_names)
+    for audit in result.selections:
+        target = audit.target_sample_id
+        if len(audit.indices) != len(audit.owners) or len(audit.indices) != len(audit.sources):
+            raise AssertionError(f"Incomplete dynamic-panel lineage for {target}")
+        if target in audit.owners or any(target in sources for sources in audit.sources):
+            raise AssertionError(f"Target-derived haplotype selected for {target}")
+        totals["backends"].add(audit.backend)
+        totals["audited_target_windows"] += 1
+        totals["audited_columns"] += len(audit.indices)
+        totals["uncovered_cells"] += audit.uncovered_sites
+
+
+def call_dynamic_cohort(
+    sites: Sites,
+    sample_names: Sequence[str],
+    cache_map: Mapping[str, tuple[Path, Path | None]],
+    out_vcf_path: str | Path,
+    *,
+    panel_mat: np.ndarray | None,
+    learned_panel: np.ndarray | None,
+    dynamic: DynamicPanelOptions,
+    inference_options: InferenceOptions,
+    ploidy: int,
+    lam: float,
+    theta: float,
+    read_err: float,
+    seq_err: float,
+    unif: float,
+    chunk_size: int,
+    overlap: int,
+    nproc: int,
+    work_dir: str | Path,
+    contig_lengths: dict[str, int] | None = None,
+    cohort_qc: bool = False,
+    qc_summary_dir: str | Path | None = None,
+    summary_json: str | Path | None = None,
+    summary_txt: str | Path | None = None,
+) -> Path:
+    """Stream an independent base and leave-one-out donor calls to a target-only VCF."""
+    started_at = datetime.now().isoformat(timespec="seconds")
+    start = time.perf_counter()
+    targets = tuple(sample_names)
+    if not targets or not len(sites):
+        raise ValueError("Dynamic calling requires target samples and SNPs")
+    donors = targets if dynamic.donor_ids is None else dynamic.donor_ids
+    if dynamic.iterations == 1:
+        donors = ()
+    samples = tuple(dict.fromkeys((*targets, *donors)))
+    source_ids = dynamic.base_source_ids or ()
+    overlap_ids = set(targets).intersection(source_ids)
+    if overlap_ids:
+        raise ValueError("Base panel training sources overlap the target samples: " + ", ".join(sorted(overlap_ids)))
+    counts_paths = [cache_map[name][0] for name in samples]
+    obs_paths = {name: cache_map[name][1] for name in samples}
+    n_targets = len(targets)
+    medians = _sample_depth_medians(counts_paths) if inference_options.max_depth_ratio is not None else None
+    target_slice = slice(None, n_targets)
+    rounds = [
+        dict(round=i + 1, seconds=0.0, candidate_haps_min=float("inf"), candidate_haps_max=0,
+             target_cells=0, uncovered_cells=0, audited_target_windows=0, audited_columns=0,
+             leakage=0, backends=set())
+        for i in range(dynamic.iterations)
+    ]
+    final_path = Path(out_vcf_path)
+    qc_result = None
+    depth_sum = covered = 0
+    logger.info("[dynamic-panel] targets=%d donors=%d passes=%d cap=%d reserve_base=%d base_sources=%s",
+                n_targets, len(donors), dynamic.iterations, dynamic.max_panel_haps, dynamic.reserve_base_haps,
+                "undeclared" if dynamic.base_source_ids is None else len(source_ids))
+
+    with ExitStack() as output:
+        call_path = final_path
+        if cohort_qc:
+            qc_dir = output.enter_context(tempfile.TemporaryDirectory(prefix="polydose_qc_", dir=work_dir))
+            call_path = Path(qc_dir) / "raw.vcf"
+        with StreamingVcfWriter(call_path, sites, targets, ploidy, contig_lengths, threads=max(1, nproc)) as writer:
+            for chrom, lo, hi in sites.chrom_slices:
+                ref, alt = _dynamic_chromosome_counts(counts_paths, lo, hi, len(sites))
+                depth = ref + alt
+                depth_sum += int(depth[:, target_slice].sum())
+                covered += int(np.count_nonzero(depth[:, target_slice]))
+
+                def load_observations(sample, start, end):
+                    obs = _load_window_observations(obs_paths[sample], lo + start, lo + end)
+                    return None if obs is None else obs[:3]
+
+                for chunk in iterative_dynamic_call(
+                    sites.pos[lo:hi], None if panel_mat is None else panel_mat[lo:hi], alt, depth, samples,
+                    learned_panel=None if learned_panel is None else learned_panel[lo:hi],
+                    base_source_ids=source_ids, donor_sample_ids=donors, target_sample_ids=targets,
+                    observation_loader=load_observations, ploidy=ploidy, iterations=dynamic.iterations,
+                    chunk_size=chunk_size, overlap=overlap, coarse_k=dynamic.coarse_k,
+                    max_panel_haps=dynamic.max_panel_haps, reserve_base_haps=dynamic.reserve_base_haps,
+                    near_hamming=dynamic.near_hamming, inference_options=inference_options,
+                    phasing_options=dynamic.phasing, median_depths=medians, lam=lam, theta=theta,
+                    read_err=read_err, seq_err=seq_err, unif=unif, workers=nproc,
+                ):
+                    for totals, result in zip(rounds, chunk.rounds, strict=True):
+                        _dynamic_round_summary(totals, result, targets, chunk.end - chunk.start)
+                    core = slice(chunk.start, chunk.end)
+                    writer.write_chunk(
+                        lo + chunk.start, lo + chunk.end, chunk.rounds[-1].posterior,
+                        ref[core, target_slice], alt[core, target_slice],
+                    )
+                logger.info("[dynamic-panel] completed %s with %d SNPs", chrom, hi - lo)
+        if cohort_qc:
+            qc_result = annotate_cohort_vcf_qc(
+                call_path, final_path, ploidy=ploidy, summary_dir=qc_summary_dir,
+                sample_medians=None if medians is None else medians[target_slice], index=True,
+            )
+            logger.info("[qc] annotated %d/%d records -> %s", qc_result.evaluated, qc_result.records, final_path)
+
+    for stage in rounds:
+        stage["backends"] = sorted(stage["backends"])
+        stage["uncovered_fraction"] = stage["uncovered_cells"] / stage["target_cells"]
+        logger.info(
+            "[dynamic-panel] pass=%d seconds=%.3f candidates=%d..%d uncovered=%.2f%% "
+            "audited_windows=%d audited_columns=%d leakage=%d",
+            stage["round"], stage["seconds"], stage["candidate_haps_min"], stage["candidate_haps_max"],
+            100 * stage["uncovered_fraction"], stage["audited_target_windows"], stage["audited_columns"],
+            stage["leakage"],
+        )
+    elapsed = time.perf_counter() - start
+    logger.info("[dynamic-panel] finished %s in %s", final_path, format_duration(elapsed))
+    if summary_json is not None or summary_txt is not None:
+        cells = n_targets * len(sites)
+        qc = {"mean_depth": round(depth_sum / cells, 4), "covered_pct": round(100 * covered / cells, 2)}
+        if qc_result is not None:
+            qc.update(records_evaluated=qc_result.evaluated, summary_tsv=str(qc_result.summary_tsv),
+                      summary_txt=str(qc_result.summary_txt))
+        payload = {
+            "version": __version__, "command": "call", "started_at": started_at, "output": str(final_path),
+            "finished_at": datetime.now().isoformat(timespec="seconds"), "samples": n_targets,
+            "sites": len(sites), "chroms": len(sites.chrom_slices), "ploidy": ploidy,
+            "fragment_samples": sum(obs_paths[name] is not None for name in targets),
+            "backend": ", ".join(sorted({b for stage in rounds for b in stage["backends"]})),
+            "params": dict(threads=nproc, chunk_size=chunk_size, overlap=overlap, lam=lam, theta=theta,
+                           read_err=read_err, seq_err=seq_err, unif=unif, emission=inference_options.emission.model,
+                           emission_rho=inference_options.emission.rho, ref_bias=inference_options.emission.ref_bias,
+                           max_depth_ratio=inference_options.max_depth_ratio),
+            "dynamic_panel": {
+                "learned_base": learned_panel is not None, "base_sources_declared": dynamic.base_source_ids is not None,
+                "base_sources": len(source_ids), "donors": len(donors), "coarse_k": dynamic.coarse_k,
+                "max_panel_haps": dynamic.max_panel_haps, "reserve_base_haps": dynamic.reserve_base_haps,
+                "near_hamming": dynamic.near_hamming, "phasing": dataclasses.asdict(dynamic.phasing),
+                "resume_supported": False, "rounds": rounds,
+            },
+            "qc": qc, "timings_s": {"total": elapsed}, "peak_rss_mib": peak_rss_mib(),
+        }
+        if summary_json is not None:
+            write_summary_json(summary_json, payload)
+        if summary_txt is not None:
+            write_summary_txt(summary_txt, payload)
+    return final_path
 
 
 def joint_call_cohort(

@@ -121,6 +121,28 @@ polydose run --ref ref.fa --sites sites.tsv --samplesheet samples.tsv \
 
 VCF 路径直接读取等位计数。BAM 与 FASTQ 路径调用 samtools 和 bcftools，FASTQ 先经 bwa-mem2 或 minimap2 比对。输出位点表可直接传给 `run`。
 
+### 使用留一动态面板判定 SNP 剂量
+
+缓存就绪时用 `call --iterative-panel`。从 FASTQ 起跑时用 `run --dynamic-panel`，计数后进入同一条动态路径。两个开关默认关闭。供体先用独立底座定相，每个目标调用时排除它自身和间接来自它的供体列。
+
+```bash
+polydose call --iterative-panel --sites sites.tsv --samplesheet targets.tsv \
+  --cache-dir cache --panel assembly.tsv --panel-base-q p182.q.tsv \
+  --panel-base-source-list training.ids --panel-donor-list donors.ids \
+  --max-panel-haps 20 --reserve-base-haps 16 --cohort-qc \
+  --out calls.vcf.gz --summary-json dynamic.json --summary-txt dynamic.txt
+```
+
+此设置在每个 20 列窗口保留与目标最匹配的 16 条基础列，余槽最多容纳 4 条合格供体列。默认容量为 16，`--reserve-base-haps 0` 表示由筛选统一分配槽位。`--panel-coarse-k` 默认 48，至少等于窗口容量。`--panel-iterations` 默认 2，设为 1 时只调用独立底座。
+
+只用组装底座时传 `--panel`。组装与学习面板并用时，学习矩阵的前导单倍型列必须与组装列同序。组装面板的已知等位保持固定，缺失等位与额外列使用学习概率。纯学习底座只传 `--panel-base-q`。提供完整的训练样本清单可核验其独立性，清单与 VCF 目标有交集时会在计数前报错。未提供清单时，运行摘要将训练来源标记为未声明。
+
+供体清单每行一个 ID。省略时允许目标互借，空清单关闭借用。目标清单以外的供体使用 `--cache-dir` 或 `<work-dir>/cache` 中已就绪且与位点表对齐的缓存。VCF 只包含目标样本，保留原始 AD 和 DP，兼容 `--cohort-qc`。
+
+`--panel-phase-strategy posterior_copy` 默认使用供体读段，`posterior_only` 只使用拷贝状态概率。`--panel-low-confidence` 默认 `soft`，也可用 `nan`。稀疏锚点步长 `--panel-anchor-stride` 默认 8。窗口平均深度达到 `--panel-dense-min-depth`（默认 6）时，`--panel-dense-anchor-stride` 默认将步长缩至 2。设为 1 时逐位点设锚。`--panel-near-hamming` 默认 0，可控制近重复列的筛除。
+
+动态 `run` 接受 `--em-mode auto` 或 `fixed`，两者均直接使用提供的独立底座。联合 EM、`--resume-em`、`--q`、联合 SV、碱基质量加权、`--genetic-map`、`--local-lam`、发射或错配参数拟合、拷贝先验和 `--soft-depth` 属于现有常规路径。动态路径可使用 `--max-depth-ratio`。动态调用每次完整运行，现有 `--resume` 的静态指纹尚未纳入独立底座、训练和供体清单、动态定相及窗口筛选设置。运行日志和摘要记录各轮耗时、候选面板规模、未覆盖率及留一审计汇总。
+
 ### 断点续跑联合分型
 
 ~~~sh

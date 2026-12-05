@@ -14,11 +14,20 @@ from . import __version__
 from ._hmm_rust import rust_abi_version, rust_available, rust_library_path
 from ._inference import DEFAULT_BEAM_MASS, DEFAULT_BEAM_STATES, InferenceOptions
 from .build_panel import build_panel_from_assemblies, build_panel_from_pafs
-from .cohort import SampleSpec, fit_cohort_panel, joint_call_cohort, parse_samplesheet, prepare_sample_caches
+from .cohort import (
+    DynamicPanelOptions,
+    SampleSpec,
+    call_dynamic_cohort,
+    fit_cohort_panel,
+    joint_call_cohort,
+    parse_samplesheet,
+    prepare_sample_caches,
+)
 from .cohort_qc import CohortQCThresholds, annotate_cohort_vcf_qc
 from .discover import discover_sites_from_cohort, discover_sites_from_vcf
 from .emission import EmissionParams
 from .hmm import DEFAULT_LAM, DEFAULT_READ_ERR, DEFAULT_SEQ_ERR, DEFAULT_THETA, DEFAULT_UNIF
+from .iterative_panel import PhasingOptions
 from .kwin_runner import build_decoy_cache, read_contig_lengths
 from .log import (
     configure_logging,
@@ -137,6 +146,116 @@ def _add_call_qc_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--qc-summary-dir", type=Path, help="Directory for qc_summary.tsv and qc_summary.txt")
     ap.add_argument("--collapsed-weight", type=float, default=0.25,
                     help="Additional multiplier on repeat sites for --soft-depth (default: 0.25)")
+
+
+def _add_dynamic_panel_args(ap: argparse.ArgumentParser, flag: str) -> None:
+    ap.add_argument(flag, dest="dynamic_panel", action="store_true", help="Call with a leave-one-out dynamic SNP panel")
+    ap.add_argument("--panel-iterations", type=int, default=2, help="Dynamic panel passes (default: 2)")
+    ap.add_argument("--panel-coarse-k", type=int, default=48, help="Dynamic shortlist size (default: 48)")
+    ap.add_argument("--reserve-base-haps", type=int, default=0,
+                    help="Reserve this many window slots for the best base haplotypes (default: 0)")
+    ap.add_argument("--panel-base-q", type=Path, help="Independently learned base probabilities (q.tsv)")
+    ap.add_argument("--panel-base-source-list", type=Path, help="Training sample IDs for the base panel, one per line")
+    ap.add_argument("--panel-donor-list", type=Path,
+                    help="Donor sample IDs, one per line; extra donors must have aligned caches")
+    ap.add_argument("--panel-phase-strategy", choices=["posterior_copy", "posterior_only"], default="posterior_copy")
+    ap.add_argument("--panel-low-confidence", choices=["soft", "nan"], default="soft")
+    ap.add_argument("--panel-anchor-stride", type=int, default=8, help="Sparse state-anchor stride (default: 8)")
+    ap.add_argument("--panel-dense-anchor-stride", type=int, default=2, help="Dense state-anchor stride (default: 2)")
+    ap.add_argument("--panel-dense-min-depth", type=float, default=6,
+                    help="Minimum mean window depth for dense anchoring (default: 6)")
+    ap.add_argument("--panel-near-hamming", type=float, default=0.0,
+                    help="Optional near-duplicate haplotype tolerance (default: 0)")
+
+
+def _sample_id_list(path: Path | None) -> tuple[str, ...] | None:
+    if path is None:
+        return None
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise SystemExit(f"Cannot read sample ID list {path}: {exc}") from exc
+    ids = tuple(name for line in lines if (name := line.strip()) and not name.startswith("#"))
+    if any(len(name.split()) != 1 for name in ids) or len(set(ids)) != len(ids):
+        raise SystemExit(f"{path} must contain one unique sample ID per line")
+    return ids
+
+
+def _dynamic_options(args: argparse.Namespace, samples: list[SampleSpec]) -> DynamicPanelOptions | None:
+    if not getattr(args, "dynamic_panel", False):
+        return None
+    if args.resume:
+        raise SystemExit(
+            "Dynamic panel mode does not support --resume. Static checkpoints do not fingerprint "
+            "the independent base, training and donor lists or dynamic phasing and selection settings."
+        )
+    if args.q:
+        raise SystemExit("Use --panel-base-q for an independent learned panel in dynamic panel mode, instead of --q")
+    em_mode = getattr(args, "em_mode", "fixed")
+    if em_mode not in ("auto", "fixed") or getattr(args, "resume_em", False):
+        raise SystemExit("Dynamic panel mode requires --em-mode auto or fixed and cannot run or resume joint EM")
+    conflicts = [
+        ("--sv-sites", args.sv_sites), ("--sv-panel", args.sv_panel), ("--sv-em", args.sv_em != "none"),
+        ("--soft-depth", args.soft_depth), ("--base-qualities", args.base_qualities),
+        ("--genetic-map", args.genetic_map), ("--local-lam", args.local_lam),
+        ("--alpha-ibd", args.alpha_ibd is not None), ("--estimate-alpha-ibd", args.estimate_alpha_ibd),
+        ("--estimate-emission", args.estimate_emission),
+        ("--estimate-copy-mismatch", args.estimate_copy_mismatch),
+    ]
+    unsupported = [flag for flag, active in conflicts if active]
+    if unsupported:
+        raise SystemExit("Dynamic panel mode does not support " + ", ".join(unsupported))
+    if not args.panel and args.panel_base_q is None:
+        raise SystemExit("Dynamic panel mode requires --panel or --panel-base-q")
+    source_ids = _sample_id_list(args.panel_base_source_list)
+    donors = _sample_id_list(args.panel_donor_list)
+    held_out = {sample.sample for sample in samples}
+    overlap = held_out.intersection(source_ids or ())
+    if overlap:
+        raise SystemExit("Base panel training sources overlap the target samples: " + ", ".join(sorted(overlap)))
+    for name in donors or ():
+        if name not in held_out and (name in (".", "..") or any(ch in name for ch in "/\\:")):
+            raise SystemExit(f"Invalid cached donor sample ID: {name!r}")
+    try:
+        return DynamicPanelOptions(
+            iterations=args.panel_iterations, coarse_k=args.panel_coarse_k,
+            max_panel_haps=16 if args.max_panel_haps is None else args.max_panel_haps,
+            reserve_base_haps=args.reserve_base_haps, near_hamming=args.panel_near_hamming,
+            donor_ids=donors, base_source_ids=source_ids,
+            phasing=PhasingOptions(
+                strategy=args.panel_phase_strategy, low_confidence=args.panel_low_confidence,
+                anchor_stride=args.panel_anchor_stride, dense_anchor_stride=args.panel_dense_anchor_stride,
+                dense_min_mean_depth=args.panel_dense_min_depth,
+            ),
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+
+
+def _call_dynamic(args, dynamic, sites, samples, cache_map, cache_dir, work_dir, options, *, keep_obs):
+    panel_mat, hap_names = load_panel_matrix(args.panel, sites) if args.panel else (None, None)
+    learned_panel, q_names = (
+        load_panel_matrix(args.panel_base_q, sites) if args.panel_base_q is not None else (None, None)
+    )
+    if learned_panel is not None and args.no_freeze_panel:
+        panel_mat = None
+    elif learned_panel is not None and hap_names and q_names[:len(hap_names)] != hap_names:
+        raise SystemExit("The learned base must start with the --panel haplotypes in the same order")
+    if dynamic.iterations > 1:
+        extra_donors = [SampleSpec(name, []) for name in (dynamic.donor_ids or ()) if name not in cache_map]
+        if extra_donors:
+            cache_map = {**cache_map, **prepare_sample_caches(
+                extra_donors, sites, cache_dir, keep_obs=keep_obs, allow_cached_without_obs=True,
+            )}
+    call_dynamic_cohort(
+        sites, [s.sample for s in samples], cache_map, args.out,
+        panel_mat=panel_mat, learned_panel=learned_panel, dynamic=dynamic, inference_options=options,
+        ploidy=args.ploidy, lam=args.lam, theta=args.theta, seq_err=args.seq_err, read_err=args.read_err,
+        unif=args.unif, chunk_size=args.chunk_size, overlap=args.overlap, nproc=args.threads, work_dir=work_dir,
+        contig_lengths=read_contig_lengths(args.ref) if args.ref else None,
+        cohort_qc=args.cohort_qc, qc_summary_dir=args.qc_summary_dir,
+        summary_json=args.summary_json, summary_txt=args.summary_txt,
+    )
 
 
 def _model_args(args: argparse.Namespace) -> dict:
@@ -455,6 +574,7 @@ def cmd_call(args: argparse.Namespace) -> None:
     options = _inference_options(args)
     sites = load_sites(args.sites)
     samples, _ = _resolve_samples_and_sites(args, allow_sample_only=True)
+    dynamic = _dynamic_options(args, samples)
     cache_dir = Path(args.cache_dir)
     cache_map = prepare_sample_caches(
         samples=samples,
@@ -467,6 +587,10 @@ def cmd_call(args: argparse.Namespace) -> None:
     )
     if args.site_only:
         cache_map = {name: (counts, None) for name, (counts, _) in cache_map.items()}
+    if dynamic is not None:
+        _call_dynamic(args, dynamic, sites, samples, cache_map, cache_dir, cache_dir, options,
+                      keep_obs=not args.site_only)
+        return
     panel_mat = panel_haps = None
     if args.panel:
         panel_mat, panel_haps = load_panel_matrix(args.panel, sites)
@@ -527,6 +651,7 @@ def cmd_run(args: argparse.Namespace) -> None:
     options = _inference_options(args)
     sites = load_sites(args.sites)
     samples, _ = _resolve_samples_and_sites(args)
+    dynamic = _dynamic_options(args, samples)
     work_dir = Path(args.work_dir)
     cache_dir = work_dir / "cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -557,6 +682,9 @@ def cmd_run(args: argparse.Namespace) -> None:
 
     if args.no_obs:
         cache_map = {name: (counts, None) for name, (counts, _) in cache_map.items()}
+    if dynamic is not None:
+        _call_dynamic(args, dynamic, sites, samples, cache_map, cache_dir, work_dir, options, keep_obs=not args.no_obs)
+        return
     panel_mat = hap_names = None
     if args.panel:
         panel_mat, hap_names = load_panel_matrix(args.panel, sites)
@@ -830,6 +958,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cal.add_argument("--summary-txt", help="Optional path to write a human-readable .txt run summary report")
     _add_hmm_args(p_cal, can_estimate_copy_mismatch=True)
     _add_call_qc_args(p_cal)
+    _add_dynamic_panel_args(p_cal, "--iterative-panel")
     _add_sv_args(p_cal)
     _add_logging_args(p_cal)
     p_cal.set_defaults(func=cmd_call)
@@ -874,6 +1003,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_kwin_args(p_run)
     _add_hmm_args(p_run, can_estimate_copy_mismatch=True)
     _add_call_qc_args(p_run)
+    _add_dynamic_panel_args(p_run, "--dynamic-panel")
     _add_sv_args(p_run)
     _add_logging_args(p_run)
     p_run.set_defaults(func=cmd_run)

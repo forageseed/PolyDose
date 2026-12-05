@@ -121,6 +121,28 @@ polydose run --ref ref.fa --sites sites.tsv --samplesheet samples.tsv \
 
 The VCF route reads allele counts. The BAM and FASTQ routes use samtools and bcftools. FASTQ alignment uses bwa-mem2 or minimap2. The output site table can be passed directly to `run`.
 
+### Call with a leave-one-out dynamic SNP panel
+
+Use `call --iterative-panel` for existing caches or `run --dynamic-panel` to count FASTQs first and use the same dynamic caller. Both flags default to off. The caller phases donors from an independent base panel, then calls each target with its own and target-derived donor columns excluded.
+
+```bash
+polydose call --iterative-panel --sites sites.tsv --samplesheet targets.tsv \
+  --cache-dir cache --panel assembly.tsv --panel-base-q p182.q.tsv \
+  --panel-base-source-list training.ids --panel-donor-list donors.ids \
+  --max-panel-haps 20 --reserve-base-haps 16 --cohort-qc \
+  --out calls.vcf.gz --summary-json dynamic.json --summary-txt dynamic.txt
+```
+
+This design reserves the 16 best-matching base columns in each 20-slot window. Up to four remaining slots come from eligible donor haplotypes. The default capacity is 16, with `--reserve-base-haps 0` for unconstrained selection. `--panel-coarse-k` defaults to 48 and must be at least the window capacity. `--panel-iterations` defaults to 2. One pass calls the independent base alone.
+
+Without `--panel-base-q`, use an assembly panel via `--panel`. With both inputs, the learned matrix starts with the assembly haplotypes in the same order. Known assembly alleles stay fixed and learned probabilities supply missing alleles and extra columns. Use `--panel-base-q` alone for a learned-only base. Provide the complete training list to audit its independence. Overlap with the VCF targets is rejected before counting. If the list is omitted, the run summary labels the training sources as undeclared.
+
+The donor list has one sample ID per line. Omit it to borrow among the targets or pass an empty list to call without borrowing. Donors named outside the target sheet use aligned, completed caches in `--cache-dir` or `<work-dir>/cache`. They do not become VCF samples. The VCF keeps the original AD and DP values and supports `--cohort-qc`.
+
+The default `--panel-phase-strategy posterior_copy` uses donor read evidence. `posterior_only` uses copying-state probabilities. `--panel-low-confidence` defaults to `soft` and also accepts `nan`. The sparse `--panel-anchor-stride` defaults to 8. With local mean depth at least `--panel-dense-min-depth` (default 6), `--panel-dense-anchor-stride` reduces the stride to 2 by default. Use 1 for per-site anchors. `--panel-near-hamming` defaults to 0 and controls optional near-duplicate removal.
+
+Dynamic calling in `run` accepts `--em-mode auto` or `fixed` and uses the supplied independent base in either case. Joint EM, `--resume-em`, `--q`, joint SV calling, base-quality weighting, `--genetic-map`, `--local-lam`, fitted emission or mismatch parameters, copy priors and `--soft-depth` are outside this route. Fixed depth caps through `--max-depth-ratio` are available. Dynamic calls currently start from scratch. Static `--resume` fingerprints cover the static inputs and lack the independent base, training and donor lists, dynamic phasing and window selection settings required for dynamic resume. The run log and summaries record pass timings, candidate panel sizes, uncovered fractions and leave-one-out audit totals.
+
 ### Resume joint calling
 
 ~~~sh
