@@ -266,3 +266,83 @@ def test_call_cli_resumes_mixed_chunks_without_recomputation(tmp_path, monkeypat
         cli.main([*resumed_args, "--read-err", "0.20"])
     assert {p.name: p.read_bytes() for p in committed} == fingerprints
     assert not visited and gzip.decompress(resumed.read_bytes()) == expected
+
+
+_PS_HEADER = (
+    "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=220>\n"
+    '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+)
+_PS_FORMAT = '##FORMAT=<ID=PS,Number=1,Type=Integer,Description="Phase set">\n'
+
+
+def _block_phased_vcf(path, *, declare_ps=True):
+    """Two 4x samples on the cached_reads sites; s_a breaks its phase between 40 and 100."""
+    rows = [
+        (40, "C", "0|0|1|1:40", "0|1|0|1:40"),
+        (100, "G", "1|0|1|0:100", "1|1|0|0:40"),
+        (160, "T", "0|1|1|0:100", "0|0|1|1:40"),
+    ]
+    header = _PS_HEADER + (_PS_FORMAT if declare_ps else "")
+    body = "".join(f"chr1\t{pos}\t.\tA\t{alt}\t.\tPASS\t.\tGT:PS\t{a}\t{b}\n" for pos, alt, a, b in rows)
+    path.write_text(header + "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts_a\ts_b\n" + body, encoding="ascii")
+    return path
+
+
+def test_panel_cli_routes_block_phased_vcfs_and_keeps_graph_vcfs_unchanged(tmp_path):
+    from polydose.longread_panel import load_phase_blocks
+    from polydose.panel import vcf_to_panel
+
+    small = ["--min-block-sites", "1", "--min-block-bp", "0"]
+    vcf = _block_phased_vcf(tmp_path / "phased.vcf")
+    cli.main(["panel", str(vcf), str(tmp_path / "blocks"), *small])
+    meta = load_phase_blocks(tmp_path / "blocks.phase_blocks.json")
+    assert [(b["sample"], b["pos"]) for b in meta["breaks"]] == [("s_a", 100)]
+    assert (tmp_path / "blocks.phase_blocks.tsv").is_file()
+    _, names = load_panel_matrix(tmp_path / "blocks.panel.tsv", load_sites(tmp_path / "blocks.sites.tsv"))
+    assert len(names) == 8
+
+    plain = _block_phased_vcf(tmp_path / "plain.vcf", declare_ps=False)
+    for source, out, extra in ((plain, "auto", []), (vcf, "off", ["--phase-blocks", "off"])):
+        cli.main(["panel", str(source), str(tmp_path / out), *extra])
+        vcf_to_panel(source, tmp_path / f"{out}.ref")
+        for suffix in (".panel.tsv", ".sites.tsv"):
+            assert (tmp_path / f"{out}{suffix}").read_bytes() == (tmp_path / f"{out}.ref{suffix}").read_bytes()
+        assert not (tmp_path / f"{out}.phase_blocks.json").exists()
+    with pytest.raises(SystemExit, match="SAMPLE=HAP"):
+        cli.main(["panel", str(vcf), str(tmp_path / "bad"), "--flopp", "s_a"])
+
+
+def test_call_cli_break_rho_is_opt_in_and_fingerprinted(tmp_path, monkeypatch, cached_reads):
+    from polydose.hmm import compute_rho
+
+    sites_path, _, sheet, counts, _ = cached_reads
+    vcf = _block_phased_vcf(tmp_path / "phased.vcf")
+    cli.main(["panel", str(vcf), str(tmp_path / "lr"), "--min-block-sites", "1", "--min-block-bp", "0"])
+    profiles = []
+    real_rho = cohort._cohort_rho
+
+    def record(*args, **kwargs):
+        profiles.append(real_rho(*args, **kwargs))
+        return profiles[-1]
+
+    monkeypatch.setattr(cohort, "_cohort_rho", record)
+    args = [
+        "call", "--sites", str(sites_path), "--samplesheet", str(sheet), "--cache-dir", str(counts.parent),
+        "--panel", str(tmp_path / "lr.panel.tsv"), "--threads", "1", "--hmm-engine", "python", "--resume",
+    ]
+    cli.main([*args, "--out", str(tmp_path / "base.vcf.gz")])
+    cli.main([*args, "--out", str(tmp_path / "zero.vcf.gz"), "--break-rho", "0"])
+    assert profiles[:2] == [None, None]
+    assert (tmp_path / "base.vcf.gz").read_bytes() == (tmp_path / "zero.vcf.gz").read_bytes()
+
+    with pytest.raises(ValueError, match="Checkpoint fingerprint"):
+        cli.main([*args, "--out", str(tmp_path / "break.vcf.gz"), "--break-rho", "0.25"])
+    base = compute_rho(load_sites(sites_path).pos)
+    boosted = profiles[-1]
+    assert boosted[0] == base[0] and boosted[2] == pytest.approx(base[2])
+    assert boosted[1] > base[1] + 0.05
+
+    bare = tmp_path / "bare.panel.tsv"
+    shutil.copyfile(tmp_path / "lr.panel.tsv", bare)
+    with pytest.raises(SystemExit, match="--break-rho needs"):
+        cli.main([*args[:8], str(bare), *args[9:], "--out", str(tmp_path / "x.vcf"), "--break-rho", "0.25"])

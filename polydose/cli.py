@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime
+import gzip
 import platform
 import sys
 import time
@@ -39,6 +40,7 @@ from .log import (
     write_summary_json,
     write_summary_txt,
 )
+from .longread_panel import load_phase_blocks, phased_vcf_to_panel
 from .panel import load_panel_matrix, load_sites, vcf_to_panel
 from .sv import load_sv_panel, load_sv_sites, scan_sv_sample
 
@@ -102,6 +104,10 @@ def _add_hmm_args(ap: argparse.ArgumentParser, *, can_estimate_copy_mismatch: bo
                                help=f"Recombination switch rate / bp (default: {DEFAULT_LAM})")
     recombination.add_argument("--genetic-map", type=Path, help="Use an anchored chrom/pos/cM TSV for recombination")
     recombination.add_argument("--local-lam", action="store_true", help="Estimate relative local rates from panel LD")
+    ap.add_argument("--phase-blocks", type=Path,
+                    help="Panel phase blocks JSON (default: <panel prefix>.phase_blocks.json when present)")
+    ap.add_argument("--break-rho", type=float, default=0.0,
+                    help="Extra switching at panel phase-block breaks; 0 disables (default: 0, try 0.25)")
     copy_prior = ap.add_mutually_exclusive_group()
     copy_prior.add_argument("--alpha-ibd", type=float, help="Fixed copy-sharing prior weight in [0, 1)")
     copy_prior.add_argument("--estimate-alpha-ibd", action="store_true",
@@ -198,6 +204,7 @@ def _dynamic_options(args: argparse.Namespace, samples: list[SampleSpec]) -> Dyn
         ("--sv-sites", args.sv_sites), ("--sv-panel", args.sv_panel), ("--sv-em", args.sv_em != "none"),
         ("--soft-depth", args.soft_depth), ("--base-qualities", args.base_qualities),
         ("--genetic-map", args.genetic_map), ("--local-lam", args.local_lam),
+        ("--break-rho", args.break_rho > 0),
         ("--alpha-ibd", args.alpha_ibd is not None), ("--estimate-alpha-ibd", args.estimate_alpha_ibd),
         ("--estimate-emission", args.estimate_emission),
         ("--estimate-copy-mismatch", args.estimate_copy_mismatch),
@@ -262,7 +269,35 @@ def _model_args(args: argparse.Namespace) -> dict:
     return dict(
         genetic_map=args.genetic_map, local_lam=args.local_lam,
         alpha_ibd=args.alpha_ibd, estimate_alpha=args.estimate_alpha_ibd,
+        **_phase_block_args(args),
     )
+
+
+def _phase_block_args(args: argparse.Namespace) -> dict:
+    """Resolve panel phase blocks once; they change rho only with an explicit --break-rho > 0."""
+    cached = getattr(args, "_phase_block_args", None)
+    if cached is not None:
+        return cached
+    break_rho = args.break_rho
+    if not 0.0 <= break_rho <= 1.0:
+        raise SystemExit("--break-rho must be in [0, 1]")
+    path = args.phase_blocks
+    if path is None and getattr(args, "panel", None) and str(args.panel).endswith(".panel.tsv"):
+        sidecar = Path(str(args.panel)[: -len(".panel.tsv")] + ".phase_blocks.json")
+        path = sidecar if sidecar.is_file() else None
+    if path is None:
+        if break_rho > 0:
+            raise SystemExit("--break-rho needs --phase-blocks or a <panel prefix>.phase_blocks.json next to --panel")
+        resolved: dict = dict(phase_blocks=None, break_rho=0.0)
+    else:
+        try:
+            meta = load_phase_blocks(path)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"Cannot read phase blocks {path}: {exc}") from exc
+        logger.info("[panel] phase blocks: %s, breaks=%d, break_rho=%g", path, len(meta.get("breaks", [])), break_rho)
+        resolved = dict(phase_blocks=path if break_rho > 0 else None, break_rho=break_rho)
+    args._phase_block_args = resolved
+    return resolved
 
 
 def _call_qc_args(args: argparse.Namespace) -> dict:
@@ -344,7 +379,40 @@ def _maybe_build_decoy(args: argparse.Namespace, sites_path: Path, cache_dir: Pa
     return None
 
 
+def _vcf_declares_ps(path: str | Path) -> bool:
+    """True when the VCF header declares FORMAT/PS (block-phased input such as whatshap polyphase)."""
+    opener = gzip.open if str(path).endswith((".gz", ".bgz")) else open
+    with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if not line.startswith("##"):
+                return False
+            if line.startswith("##FORMAT=<ID=PS,"):
+                return True
+    return False
+
+
 def cmd_panel(args: argparse.Namespace) -> None:
+    flopp = {}
+    for value in args.flopp:
+        sample, sep, path = value.partition("=")
+        if not sep or not sample or not path:
+            raise SystemExit(f"--flopp expects SAMPLE=HAP.txt, got {value!r}")
+        flopp[sample] = path
+    use_blocks = args.phase_blocks == "on" or bool(flopp) or (
+        args.phase_blocks == "auto" and _vcf_declares_ps(args.vcf))
+    if use_blocks:
+        if args.phase_blocks == "off":
+            raise SystemExit("--flopp needs block-phased mode; drop --phase-blocks off")
+        if args.keep_nested:
+            raise SystemExit("--keep-nested applies to graph VCFs, not block-phased input")
+        stats = phased_vcf_to_panel(
+            args.vcf, args.out, region=args.region, samples=args.samples, sites_filter=args.sites,
+            min_block_sites=args.min_block_sites, min_block_bp=args.min_block_bp,
+            keep_monomorphic=args.keep_monomorphic, flopp_haplotypes=flopp or None,
+            flopp_max_gap_bp=args.flopp_max_gap,
+        )
+        logger.info("[panel] block-phased input: %s", {k: v for k, v in stats.items() if k != "phase_blocks"})
+        return
     vcf_to_panel(
         vcf_path=args.vcf,
         out_prefix=args.out,
@@ -834,6 +902,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_pan.add_argument("--sites", help="Restrict output to sites in TSV (chrom pos ref alt)")
     p_pan.add_argument("--keep-nested", action="store_true", help="Keep records with INFO/LV > 0")
     p_pan.add_argument("--keep-monomorphic", action="store_true", help="Keep sites with no ALT allele in panel")
+    p_pan.add_argument("--phase-blocks", choices=["auto", "on", "off"], default="auto",
+                       help="Block-phased input (whatshap polyphase / flopp): auto = on when FORMAT/PS is declared")
+    p_pan.add_argument("--flopp", action="append", default=[], metavar="SAMPLE=HAP.txt",
+                       help="Take SAMPLE's phase from flopp haplotype blocks (repeatable; implies block mode)")
+    p_pan.add_argument("--flopp-max-gap", type=int, help="Split flopp blocks across het gaps longer than this (bp)")
+    p_pan.add_argument("--min-block-sites", type=int, default=5, help="Mask phase blocks with fewer het sites (default: 5)")
+    p_pan.add_argument("--min-block-bp", type=int, default=1000, help="Mask phase blocks shorter than this (default: 1000)")
     _add_logging_args(p_pan)
     p_pan.set_defaults(func=cmd_panel)
 

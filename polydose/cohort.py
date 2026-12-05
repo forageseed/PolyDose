@@ -43,6 +43,7 @@ from .hmm import (
 from .iterative_panel import PhasingOptions, iterative_dynamic_call
 from .kwin_runner import import_counts_file, obs_has_quality, sample_cache_paths, scan_cohort_fastq
 from .log import format_duration, format_rss, get_logger, peak_rss_mib, write_summary_json, write_summary_txt
+from .longread_panel import apply_phase_block_breaks_to_rho
 from .model_priors import _validate_alpha, estimate_alpha_ibd, estimate_local_lam_from_panel, load_genetic_map_rho
 from .panel import Sites, load_panel_matrix, save_q_matrix
 from .sv import SvSite, fit_sv_carriers, infer_sv_dosage, load_sv_counts
@@ -495,7 +496,21 @@ def _sample_depth_medians(paths: Sequence[Path]) -> np.ndarray:
     return medians
 
 
-def _cohort_rho(sites: Sites, source_panel: np.ndarray, lam: float, genetic_map, local_lam: bool) -> np.ndarray | None:
+def _cohort_rho(
+    sites: Sites, source_panel: np.ndarray, lam: float, genetic_map, local_lam: bool,
+    phase_blocks=None, break_rho: float = 0.0,
+) -> np.ndarray | None:
+    rho = _base_cohort_rho(sites, source_panel, lam, genetic_map, local_lam)
+    if phase_blocks is None or break_rho <= 0:
+        return rho
+    if rho is None:
+        rho = np.empty(len(sites), dtype=np.float32)
+        for _, lo, hi in sites.chrom_slices:
+            rho[lo:hi] = compute_rho(sites.pos[lo:hi], lam=lam)
+    return apply_phase_block_breaks_to_rho(sites, rho, phase_blocks, break_rho)
+
+
+def _base_cohort_rho(sites: Sites, source_panel: np.ndarray, lam: float, genetic_map, local_lam: bool) -> np.ndarray | None:
     if genetic_map is not None:
         if local_lam:
             raise ValueError("Choose either a genetic map or panel-derived recombination rates")
@@ -581,10 +596,13 @@ def _model_summary(
     genetic_map,
     local_lam: bool,
     quality_samples: int,
+    break_rho: float = 0.0,
 ) -> dict[str, object]:
     model: dict[str, object] = {}
     if genetic_map is not None or local_lam:
         model["recombination"] = "genetic_map" if genetic_map is not None else "local_lam"
+    if break_rho > 0:
+        model["phase_block_break_rho"] = break_rho
     if isinstance(alpha, np.ndarray):
         model["alpha_ibd"] = dict(zip(sample_names, alpha.tolist()))
     elif alpha is not None:
@@ -758,6 +776,8 @@ def fit_cohort_panel(
     local_lam: bool = False,
     alpha_ibd: float | None = None,
     estimate_alpha: bool = False,
+    phase_blocks: str | Path | Mapping[str, object] | None = None,
+    break_rho: float = 0.0,
 ) -> tuple[np.ndarray, list[str]]:
     """Learn or refine haplotype allele-probability matrix `q` via chunked cohort EM."""
     t_start = time.perf_counter()
@@ -830,14 +850,16 @@ def fit_cohort_panel(
             logger.info("[em] resumed q from %s", q_path)
 
     t_fit0 = time.perf_counter()
-    rho_profile = _cohort_rho(sites, q if panel_mat is None else panel_mat, lam, genetic_map, local_lam)
+    rho_profile = _cohort_rho(
+        sites, q if panel_mat is None else panel_mat, lam, genetic_map, local_lam, phase_blocks, break_rho,
+    )
     inference = _estimate_from_flanks(inference, sites, q, em_paths, lam, medians, rho_profile)
     alphas = _cohort_copy_prior(inference, sites, q, em_paths, medians, lam, rho_profile, alpha_ibd, estimate_alpha)
     fit_s = time.perf_counter() - t_fit0
 
     local_haps = inference.options.panel_haps(k, ploidy)
     backend = inference.options.backend(local_haps, ploidy, with_priors=bool(quality_samples or alpha_ibd or estimate_alpha))
-    model = _model_summary(em_samples, alphas, genetic_map, local_lam, quality_samples)
+    model = _model_summary(em_samples, alphas, genetic_map, local_lam, quality_samples, break_rho)
     em_params = inference.options.emission
     rss_str = format_rss(show_peak=True)
     logger.info(
@@ -1341,6 +1363,8 @@ def joint_call_cohort(
     local_lam: bool = False,
     alpha_ibd: float | None = None,
     estimate_alpha: bool = False,
+    phase_blocks: str | Path | Mapping[str, object] | None = None,
+    break_rho: float = 0.0,
 ) -> Path:
     """Stream chromosome-by-chromosome, chunk-by-chunk joint calling into a multi-sample VCF."""
     t_start = time.perf_counter()
@@ -1363,7 +1387,9 @@ def joint_call_cohort(
         _sample_depth_medians(counts_paths)
         if soft_depth or cohort_qc or inference.options.max_depth_ratio is not None else None
     )
-    rho_profile = _cohort_rho(sites, Xs if panel_mat is None else panel_mat, lam, genetic_map, local_lam)
+    rho_profile = _cohort_rho(
+        sites, Xs if panel_mat is None else panel_mat, lam, genetic_map, local_lam, phase_blocks, break_rho,
+    )
     inference = _estimate_from_flanks(inference, sites, Xs, counts_paths, lam, depth_medians, rho_profile)
     effective_theta = theta
     if inference.options.estimate_copy_mismatch:
@@ -1414,7 +1440,7 @@ def joint_call_cohort(
     quality_samples = sum(path is not None and obs_has_quality(path) for path in obs_all)
     base_backend = inference.options.backend(local_haps, ploidy)
     backend = inference.options.backend(local_haps, ploidy, with_priors=bool(quality_samples or alpha_ibd or estimate_alpha))
-    model = _model_summary(sample_names, alphas, genetic_map, local_lam, quality_samples)
+    model = _model_summary(sample_names, alphas, genetic_map, local_lam, quality_samples, break_rho)
     prep_s = time.perf_counter() - t_start
 
     em_p = inference.options.emission
@@ -1531,6 +1557,8 @@ def joint_call_cohort(
                     inputs["rust_hmm"] = library
                 if genetic_map is not None:
                     inputs["genetic_map"] = genetic_map
+                if break_rho > 0 and isinstance(phase_blocks, (str, Path)):
+                    inputs["phase_blocks"] = phase_blocks
                 parameters = {
                     "algorithm": __version__, "backend": backend,
                     "rust_abi": rust_abi_version() if use_rust else None,

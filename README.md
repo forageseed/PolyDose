@@ -103,7 +103,16 @@ polydose run --ref ref.fa --sites sites.tsv --panel panel.tsv --samplesheet samp
 polydose run --ref ref.fa --sites sites.tsv --panel panel.tsv --samplesheet samples.tsv \
   --sv-sites sv.tsv --sv-panel sv_carriers.tsv --sv-em all \
   --work-dir work_sv/ --out cohort_joint.vcf.gz
+
+# 7. Only a linear reference plus a few HiFi/ONT samples: whatshap polyphase or flopp -> panel -> call
+whatshap polyphase --ploidy 4 --reference ref.fa -o lr_phased.vcf hifi_calls.vcf.gz hifi.bam
+polydose panel lr_phased.vcf lr_panel          # FORMAT/PS detected: also writes lr_panel.phase_blocks.{tsv,json}
+polydose panel hifi_calls.vcf.gz lr_flopp --flopp S1=S1.flopp.txt --flopp-max-gap 20000
+polydose call --sites lr_panel.sites.tsv --panel lr_panel.panel.tsv --samplesheet samples.tsv \
+  --cache-dir work/cache --out cohort_lr.vcf.gz   # optional: --break-rho 0.25 at phase-block breaks
 ```
+
+With block-phased input, heterozygous genotypes outside a phase block (or in blocks with fewer than `--min-block-sites` hets or shorter than `--min-block-bp`) become missing, while unphased homozygous genotypes are kept. Graph VCFs from PGGB / Minigraph-Cactus normally do not declare `FORMAT/PS` and keep the previous conversion; force either path with `--phase-blocks on|off`. `--break-rho` is off by default: on a 3 Mb alfalfa window with four HiFi samples it did not change accuracy, because the per-site switch rate is already high at block scale.
 
 VCF records emit cohort `INFO` (`NS`, `DP`, `AC`, `AN`, `AF`, `DR2`, plus `SVTYPE`, `END`, `SVLEN` when SV calling is enabled) and per-sample `FORMAT` (`GT:DS:GP:MP:AD:DP`). See [docs/algorithm-options.md](docs/algorithm-options.md) for full parameter details.
 
