@@ -88,7 +88,7 @@ def read_flopp_haplotypes(path: str | Path) -> dict[str, list[list[tuple[int, li
             pos = int(tokens[0].rsplit(":", 1)[-1])
             alleles: list[int | None] = []
             for tok in tokens[1:]:
-                if ":" in tok or "|" in tok:
+                if ":" in tok or "|" in tok or tok == "NA":   # per-copy support columns follow
                     break
                 value = int(tok)
                 alleles.append(None if value < 0 else value)
@@ -101,18 +101,20 @@ def read_flopp_haplotypes(path: str | Path) -> dict[str, list[list[tuple[int, li
 def _flopp_calls(path: str | Path, max_gap_bp: int | None) -> dict[tuple[str, int], tuple[list[int | None], int]]:
     """Map ``(contig, pos)`` to ``(alleles, phase set)``; the phase set is the block's first position.
 
-    flopp reports one block per contig even when no read spans a gap, so `max_gap_bp`
-    (longer than any read) can split a block between variants that cannot be linked.
+    flopp 0.2 writes one block per contig even where no read spans a gap, so `max_gap_bp`
+    (longer than any read) splits a block between heterozygous variants that cannot be
+    linked.  Homozygous variants carry no linkage and never open or extend a block.
     """
     calls: dict[tuple[str, int], tuple[list[int | None], int]] = {}
     for contig, blocks in read_flopp_haplotypes(path).items():
         for block in blocks:
             ps = prev = None
             for pos, alleles in block:
-                if ps is None or (max_gap_bp is not None and prev is not None and pos - prev > max_gap_bp):
-                    ps = pos
-                prev = pos
-                calls[(contig, pos)] = (alleles, ps)
+                if len({a for a in alleles if a is not None}) > 1:
+                    if ps is None or (max_gap_bp is not None and prev is not None and pos - prev > max_gap_bp):
+                        ps = pos
+                    prev = pos
+                calls[(contig, pos)] = (alleles, ps if ps is not None else pos)
     return calls
 
 
@@ -306,7 +308,7 @@ def phased_vcf_to_panel(
                 if ploidy.setdefault(name, len(alleles)) != len(alleles):
                     raise SystemExit(f"ploidy of {name} changes at {t[0]}:{pos}")
                 known = {a for a in alleles if a is not None}
-                if len(known) <= 1 and override is None:
+                if len(known) <= 1 and (override is None or None not in alleles):
                     calls.append((alleles, None))  # homozygous: every copy is known without phase
                     continue
                 st["het_sites"] += 1

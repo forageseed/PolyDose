@@ -160,6 +160,35 @@ def test_merged_samples_keep_independent_blocks(tmp_path: Path) -> None:
     assert only_b["haplotypes"] == 6 and list(only_b["phase_blocks"]["samples"]) == ["B6"]
 
 
+def test_flopp_contig_wide_block_with_na_support_and_homozygous_rows(tmp_path: Path) -> None:
+    """flopp 0.2 as run on HiFi: one block per contig, bare NA support, homozygous rows inside."""
+    rows = [(1000 + 300 * i, _het_pattern(4, i)) for i in range(6)]
+    rows += [(3000, [1, 1, 1, 1]), (3100, [0, 0, 0, 0])]
+    rows += [(40000 + 300 * i, _het_pattern(4, i + 1)) for i in range(6)]
+    lines = ["**chr1**"]
+    for n, (pos, alleles) in enumerate(rows, 1):
+        shown = ["-1" if (n == 2 and j == 0) else str(a) for j, a in enumerate(alleles)]
+        support = ["NA" if s == "-1" else f"{s}:9" for s in shown]
+        lines.append(f"{n}:{pos}\t" + "\t".join(shown) + "\t" + "\t".join(support) + "\t")
+    lines.append("*****")
+    flopp = tmp_path / "real.txt"
+    flopp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert read_flopp_haplotypes(flopp)["chr1"][0][1][1][0] is None
+
+    records = [(pos, ["/".join(map(str, sorted(a))) + ":."]) for pos, a in rows]
+    vcf = _write_vcf(tmp_path / "geno.vcf", ["S1"], records)
+    stats = phased_vcf_to_panel(vcf, tmp_path / "p", flopp_haplotypes={"S1": flopp},
+                                flopp_max_gap_bp=20000, keep_monomorphic=True)
+    meta = stats["phase_blocks"]
+    assert meta["samples"]["S1"]["het_sites"] == 12            # homozygous rows are not heterozygous
+    assert [(b["start_bp"], b["n_het_sites"]) for b in meta["blocks"]] == [(1000, 6), (40000, 6)]
+    assert [b["pos"] for b in meta["breaks"]] == [40000]
+    sites, mat, _ = _load(tmp_path / "p")
+    by_pos = {int(p): mat[i] for i, p in enumerate(sites.pos)}
+    assert (by_pos[3000] == 1).all() and (by_pos[3100] == 0).all()
+    assert np.isnan(by_pos[1300][0]) and not np.isnan(by_pos[1300][1:]).any()
+
+
 def _write_flopp(path: Path, blocks: list[list[tuple[int, list[int]]]]) -> Path:
     lines: list[str] = []
     n = 0
