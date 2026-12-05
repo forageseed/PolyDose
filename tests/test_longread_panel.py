@@ -181,6 +181,7 @@ def test_flopp_contig_wide_block_with_na_support_and_homozygous_rows(tmp_path: P
                                 flopp_max_gap_bp=20000, keep_monomorphic=True)
     meta = stats["phase_blocks"]
     assert meta["samples"]["S1"]["het_sites"] == 12            # homozygous rows are not heterozygous
+    assert meta["samples"]["S1"]["flopp_genotype_mismatch"] == 0   # an unsupported copy is not a mismatch
     assert [(b["start_bp"], b["n_het_sites"]) for b in meta["blocks"]] == [(1000, 6), (40000, 6)]
     assert [b["pos"] for b in meta["breaks"]] == [40000]
     sites, mat, _ = _load(tmp_path / "p")

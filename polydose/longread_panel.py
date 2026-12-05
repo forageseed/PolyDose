@@ -295,8 +295,8 @@ def phased_vcf_to_panel(
                 ps = values[ps_i] if ps_i is not None and ps_i < len(values) and values[ps_i] not in (".", "") else None
                 override = flopp.get(name, {}).get((t[0], pos))
                 if override is not None:
-                    called = sorted(a for a in alleles if a is not None)
-                    if len(called) == len(alleles) and called != sorted(a for a in override[0] if a is not None):
+                    # Only complete calls on both sides can disagree; flopp's -1 copies are just unsupported.
+                    if None not in alleles and None not in override[0] and sorted(alleles) != sorted(override[0]):
                         st["flopp_genotype_mismatch"] += 1
                     alleles, bar, ps = list(override[0]), True, str(override[1])
                 elif name in flopp:
