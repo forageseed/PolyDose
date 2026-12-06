@@ -618,6 +618,7 @@ def cmd_learn(args: argparse.Namespace) -> None:
         batch_size=args.batch_size,
         nproc=args.threads,
         em_max_samples=args.em_max_samples,
+        em_use_fragments=args.em_fragments,
         resume=args.resume,
         inference_options=options,
         summary_json=getattr(args, "summary_json", None),
@@ -780,7 +781,7 @@ def cmd_run(args: argparse.Namespace) -> None:
     if em_mode != "fixed":
         upstream.update(
             em_iters=args.em_iters, k_new=args.k_new, k_founders=args.k_founders,
-            em_max_samples=args.em_max_samples, resume_em=args.resume_em,
+            em_max_samples=args.em_max_samples, em_use_fragments=args.em_fragments, resume_em=args.resume_em,
         )
         q_path = work_dir / "panel_learned.q.tsv"
         q_mat, q_haps = fit_cohort_panel(
@@ -805,6 +806,7 @@ def cmd_run(args: argparse.Namespace) -> None:
             batch_size=args.batch_size,
             nproc=args.threads,
             em_max_samples=args.em_max_samples,
+            em_use_fragments=args.em_fragments,
             resume=args.resume_em,
             inference_options=options,
             **_model_args(args),
@@ -1007,6 +1009,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_lrn.add_argument("--k-founders", type=int, default=16, help="Total founder haplotypes for denovo (default: 16)")
     p_lrn.add_argument("--iters", type=int, default=6, help="EM iterations (default: 6)")
     p_lrn.add_argument("--em-max-samples", type=int, default=0, help="Max deepest samples to use for EM (0 = all)")
+    p_lrn.add_argument(
+        "--em-fragments",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Use fragment (.obs.npz) emission during EM (default: false for denovo, true for augment/relearn)",
+    )
     p_lrn.add_argument("--resume", action="store_true", help="Resume from existing --out q.tsv")
     p_lrn.add_argument("--summary-json", help="Optional path to write machine-readable JSON run summary")
     p_lrn.add_argument("--summary-txt", help="Optional path to write a human-readable .txt run summary report")
@@ -1070,6 +1078,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--k-new", type=int, default=4, help="Extra haplotypes for augment/relearn (default: 4)")
     p_run.add_argument("--k-founders", type=int, default=16, help="Founders for denovo EM (default: 16)")
     p_run.add_argument("--em-max-samples", type=int, default=0, help="Max deepest samples for EM (0 = all)")
+    p_run.add_argument(
+        "--em-fragments",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Use fragment (.obs.npz) emission during EM (default: false for denovo, true for augment/relearn)",
+    )
     p_run.add_argument("--resume-em", action="store_true", help="Resume EM from <work-dir>/panel_learned.q.tsv")
     p_run.add_argument("--resume", action="store_true", help="Reuse verified call chunks in --work-dir/call_ckpt")
     p_run.add_argument("--no-freeze-panel", action="store_true", help="Do not pin original 0/1 panel entries when calling")

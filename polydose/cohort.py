@@ -778,14 +778,16 @@ def fit_cohort_panel(
     estimate_alpha: bool = False,
     phase_blocks: str | Path | Mapping[str, object] | None = None,
     break_rho: float = 0.0,
+    em_use_fragments: bool | None = None,
 ) -> tuple[np.ndarray, list[str]]:
     """Learn or refine haplotype allele-probability matrix `q` via chunked cohort EM."""
     t_start = time.perf_counter()
     started_at = datetime.now().isoformat(timespec="seconds")
     s_total = len(sites)
+    use_fragments = (mode != "denovo") if em_use_fragments is None else bool(em_use_fragments)
     em_samples = _select_em_samples(sample_names, cache_map, em_max_samples)
     em_paths = [cache_map[name][0] for name in em_samples]
-    obs_paths = [cache_map[name][1] for name in em_samples]
+    obs_paths = [cache_map[name][1] for name in em_samples] if use_fragments else [None] * len(em_samples)
     fragment_samples = sum(path is not None for path in obs_paths)
     quality_samples = sum(path is not None and obs_has_quality(path) for path in obs_paths)
     inference = ChunkInference(inference_options or InferenceOptions(), ploidy, seq_err, unif)
@@ -875,10 +877,11 @@ def fit_cohort_panel(
         backend,
     )
     logger.info(
-        "[em] Params: threads=%d, batch_size=%d | fragment_samples=%d, read_err=%g | free_share=%.3f | "
+        "[em] Params: threads=%d, batch_size=%d | em_fragments=%s, fragment_samples=%d, read_err=%g | free_share=%.3f | "
         "emission=%s (rho=%.4f, ref_bias=%.4f)%s%s",
         nproc,
         batch_size,
+        use_fragments,
         fragment_samples,
         read_err,
         float(free.mean()),
@@ -985,6 +988,7 @@ def fit_cohort_panel(
             "started_at": started_at,
             "finished_at": datetime.now().isoformat(timespec="seconds"),
             "mode": mode,
+            "em_use_fragments": use_fragments,
             "samples": len(sample_names),
             "em_samples": len(em_samples),
             "fragment_samples": fragment_samples,

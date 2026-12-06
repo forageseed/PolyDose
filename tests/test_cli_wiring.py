@@ -158,7 +158,7 @@ def test_learn_cli_dispatches_em_from_cache(tmp_path, monkeypatch, cached_reads,
     q, summary = tmp_path / "learned.tsv", tmp_path / "learn.json"
     cli.main([
         "learn", "--sites", str(sites), "--samplesheet", str(sheet), "--cache-dir", str(counts.parent),
-        "--mode", "denovo", "--k-founders", "2", "--iters", "1", "--out", str(q),
+        "--mode", "denovo", "--em-fragments", "--k-founders", "2", "--iters", "1", "--out", str(q),
         "--read-err", "0.13", "--threads", "1", "--hmm-engine", "python", "--summary-json", str(summary),
     ])
     assert seen == ([0.13] if has_obs else [])
@@ -181,7 +181,7 @@ def test_run_cli_passes_read_err_and_reuses_call(tmp_path, monkeypatch, cached_r
     work, vcf, summary = tmp_path / "run", tmp_path / "run.vcf", tmp_path / "run.json"
     args = [
         "run", "--ref", str(ref), "--sites", str(sites), "--counts", str(counts), "--obs", str(obs),
-        "--sample", "s1", "--work-dir", str(work), "--out", str(vcf), "--em-mode", "denovo",
+        "--sample", "s1", "--work-dir", str(work), "--out", str(vcf), "--em-mode", "denovo", "--em-fragments",
         "--k-founders", "2", "--em-iters", "1", "--read-err", "0.17", "--threads", "1",
         "--hmm-engine", "auto", "--resume", "--summary-json", str(summary),
     ]
