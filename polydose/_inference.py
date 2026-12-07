@@ -220,6 +220,76 @@ class ChunkInference:
             likelihoods=likelihoods, state_posteriors=state_posteriors, qual=qual, alpha_ibd=alpha_ibd,
         )
 
+    def prepare_reads_sample(
+        self, alt: np.ndarray, depth: np.ndarray, obs: Observations,
+        *, qual: np.ndarray | None = None, median_depth: float | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, Observations, np.ndarray | None, np.ndarray | None]:
+        """Apply count-evidence weighting and fragment filtering consistently before exact or batched calling."""
+        raw_depth = depth
+        alt_eff, depth_eff, likelihoods = self._count_evidence(alt, depth, median_depth)
+        if qual is not None:
+            obs = prepare_observations(*obs, len(alt_eff), qual=qual)
+        obs = self._guard_fragments(obs, raw_depth, depth_eff)
+        if qual is not None:
+            return alt_eff, depth_eff, obs[:3], obs[3], likelihoods
+        return alt_eff, depth_eff, obs, None, likelihoods
+
+    def call_reads_batch(
+        self,
+        obs_list: Sequence[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]],
+        alt: np.ndarray,
+        depth: np.ndarray,
+        xr: np.ndarray,
+        xs: np.ndarray,
+        rho: np.ndarray,
+        *,
+        read_err: float = DEFAULT_READ_ERR,
+        likelihoods: np.ndarray | None = None,
+        state_posteriors: Sequence[StatePosteriors] | None = None,
+        alpha_ibd: float | None = None,
+    ) -> np.ndarray:
+        """Call a batch of samples with fragment observations through GPU or per-sample exact fallback."""
+        h = xs.shape[1]
+        if state_posteriors is not None and len(state_posteriors) != alt.shape[1]:
+            raise ValueError("Expected one anchor mapping per sample")
+        alpha_ibd = _validate_alpha(alpha_ibd)
+        has_qual = any(len(item) > 3 and item[3] is not None for item in obs_list)
+        backend = self.options.backend(h, self.ploidy, with_priors=has_qual or bool(alpha_ibd))
+        if backend == "cuda":
+            anchors = tuple(state_posteriors[0]) if state_posteriors else None
+            if anchors is not None and any(tuple(mapping) != anchors for mapping in state_posteriors):
+                raise ValueError("Batched anchor mappings must request the same sites in order")
+            kernel = _gpu_kernel(h, self.ploidy)
+            result = kernel.call_reads_batch(
+                obs_list, alt, depth, xr, xs, rho,
+                read_err=read_err, seq_err=self.seq_err, unif=self.unif,
+                likelihoods=likelihoods, anchor_sites=anchors, alpha_ibd=alpha_ibd,
+            )
+            if anchors is None:
+                return result
+            post, smoothed = result
+            for dest, sample_rows in zip(state_posteriors, smoothed):
+                _store_anchor_rows(dest, anchors, kernel.states, sample_rows)
+            return post
+
+        out = np.empty((alt.shape[0], self.ploidy + 1, alt.shape[1]), dtype=np.float32)
+        for j, item in enumerate(obs_list):
+            obs_3 = item[:3]
+            qual = item[3] if len(item) > 3 else None
+            like_j = None if likelihoods is None else likelihoods[:, :, j]
+            st_j = None if state_posteriors is None else state_posteriors[j]
+            if self.options.use_beam(h, self.ploidy):
+                out[:, :, j] = self._beam(
+                    alt[:, j], depth[:, j], xs, rho, like_j, obs=obs_3, xr=xr, read_err=read_err,
+                    state_posteriors=st_j, qual=qual, alpha_ibd=alpha_ibd,
+                )
+            else:
+                out[:, :, j] = self._reads_exact(
+                    obs_3, alt[:, j], depth[:, j], xr, xs, rho, read_err, like_j, st_j,
+                    qual=qual, alpha_ibd=alpha_ibd,
+                )
+        return out
+
     def needs_sample_selection(self, h: int) -> bool:
         selected = self.options.panel_haps(h, self.ploidy)
         return selected < h or self.options.use_beam(selected, self.ploidy)

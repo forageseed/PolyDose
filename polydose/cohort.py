@@ -398,6 +398,7 @@ def _run_call_batch(task: _CallTask) -> list[tuple[int, np.ndarray, np.ndarray, 
     )
     results = []
     site_only: list[tuple[int, np.ndarray, np.ndarray, float | None]] = []
+    read_batch: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, tuple[np.ndarray, np.ndarray, np.ndarray], np.ndarray | None, np.ndarray | None]] = []
     for j, (s_idx, c_path, o_path) in enumerate(zip(task.sample_indices, task.counts_paths, task.obs_paths)):
         with np.load(c_path) as cd:
             ref_ext = cd["ref"][ext_s0:ext_s1]
@@ -414,6 +415,14 @@ def _run_call_batch(task: _CallTask) -> list[tuple[int, np.ndarray, np.ndarray, 
             alt_f, depth_f = alt_f * weights, depth_f * weights
             if obs is not None:
                 obs = thin_fragment_observations(obs, weights, site_offset=ext_s0)
+        if backend == "cuda" and not individual and obs is not None:
+            alt_eff, depth_eff, obs_3, qual_p, like_j = inference.prepare_reads_sample(
+                alt_f, depth_f, obs[:3],
+                qual=obs[3] if len(obs) == 4 else None,
+                median_depth=med,
+            )
+            read_batch.append((s_idx, ref_ext, alt_ext, alt_eff, depth_eff, obs_3, qual_p, like_j))
+            continue
         states = dict.fromkeys(task.state_sites)
         post = inference.call_sample(
             alt_f, depth_f, Xr_chunk, Xs_chunk, rho_chunk,
@@ -423,6 +432,21 @@ def _run_call_batch(task: _CallTask) -> list[tuple[int, np.ndarray, np.ndarray, 
             alpha_ibd=float(task.alpha_ibd[j]) if per_sample_prior else task.alpha_ibd,
         )
         results.append((s_idx, post[core], ref_ext[core], alt_ext[core], states))
+
+    if read_batch:
+        alt_r = np.column_stack([item[3] for item in read_batch]).astype(np.float32)
+        depth_r = np.column_stack([item[4] for item in read_batch]).astype(np.float32)
+        obs_list = [(item[5][0], item[5][1], item[5][2], item[6]) for item in read_batch]
+        has_likes = any(item[7] is not None for item in read_batch)
+        like_r = np.stack([item[7] for item in read_batch], axis=-1) if has_likes else None
+        states_r = [dict.fromkeys(task.state_sites) for _ in read_batch]
+        post_r = inference.call_reads_batch(
+            obs_list, alt_r, depth_r, Xr_chunk, Xs_chunk, rho_chunk,
+            read_err=read_err, likelihoods=like_r,
+            state_posteriors=states_r if task.state_sites else None, alpha_ibd=task.alpha_ibd,
+        )
+        for bi, (s_idx, ref_ext, alt_ext, *_) in enumerate(read_batch):
+            results.append((s_idx, post_r[core, :, bi], ref_ext[core], alt_ext[core], states_r[bi]))
 
     if site_only:
         alt_b = np.column_stack([item[2] for item in site_only]).astype(np.float32)
