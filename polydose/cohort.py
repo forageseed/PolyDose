@@ -16,6 +16,7 @@ from typing import Mapping, Sequence
 import numpy as np
 
 from . import __version__
+from ._hmm_gpu import gpu_device_info
 from ._hmm_rust import rust_abi_version, rust_library_path
 from ._inference import ChunkInference, InferenceOptions, StatePosteriors
 from .checkpoint import CallCheckpointStore
@@ -861,11 +862,15 @@ def fit_cohort_panel(
 
     local_haps = inference.options.panel_haps(k, ploidy)
     backend = inference.options.backend(local_haps, ploidy, with_priors=bool(quality_samples or alpha_ibd or estimate_alpha))
+    eff_batch = max(1, batch_size)
+    if backend == "cuda" and not fragment_samples and not inference.needs_sample_selection(k):
+        eff_batch = max(eff_batch, min(len(em_samples), 64))
     model = _model_summary(em_samples, alphas, genetic_map, local_lam, quality_samples, break_rho)
     em_params = inference.options.emission
     rss_str = format_rss(show_peak=True)
+    gpu_str = f" | GPU: {gpu_device_info()}" if backend == "cuda" else ""
     logger.info(
-        "[em] Panel EM: mode=%s | samples=%d/%d | sites=%s | mean depth %.2fx | K=%d (window_haps=%d, window_states=%s) | backend=%s",
+        "[em] Panel EM: mode=%s | samples=%d/%d | sites=%s | mean depth %.2fx | K=%d (window_haps=%d, window_states=%s) | backend=%s%s",
         mode,
         len(em_samples),
         len(sample_names),
@@ -875,12 +880,13 @@ def fit_cohort_panel(
         local_haps,
         f"{num_states(local_haps, ploidy):,}",
         backend,
+        gpu_str,
     )
     logger.info(
         "[em] Params: threads=%d, batch_size=%d | em_fragments=%s, fragment_samples=%d, read_err=%g | free_share=%.3f | "
         "emission=%s (rho=%.4f, ref_bias=%.4f)%s%s",
         nproc,
-        batch_size,
+        eff_batch,
         use_fragments,
         fragment_samples,
         read_err,
@@ -903,7 +909,7 @@ def fit_cohort_panel(
             rho_c[0] = 0.0
             chrom_chunks.append((ext_s0, ext_s1, core_s0, core_s1, rho_c))
 
-    cols = list(range(0, len(em_paths), max(1, batch_size)))
+    cols = list(range(0, len(em_paths), eff_batch))
     last_dq = 0.0
     last_sharp = 0.0
 
@@ -920,15 +926,15 @@ def fit_cohort_panel(
                 q_c = q[ext_s0:ext_s1]
                 tasks = [
                     _EmTask(
-                        alt=alt_c[:, c : c + batch_size],
-                        depth=dp_c[:, c : c + batch_size],
+                        alt=alt_c[:, c : c + eff_batch],
+                        depth=dp_c[:, c : c + eff_batch],
                         q=q_c,
                         rho=rho_c,
                         core=(core_s0, core_s1),
                         extended=(ext_s0, ext_s1),
-                        median_depth=None if medians is None else medians[c : c + batch_size],
-                        obs_paths=obs_paths[c : c + batch_size] if fragment_samples else None,
-                        alpha_ibd=alphas[c : c + batch_size] if isinstance(alphas, np.ndarray) else alphas,
+                        median_depth=None if medians is None else medians[c : c + eff_batch],
+                        obs_paths=obs_paths[c : c + eff_batch] if fragment_samples else None,
+                        alpha_ibd=alphas[c : c + eff_batch] if isinstance(alphas, np.ndarray) else alphas,
                     )
                     for c in cols
                 ]
@@ -960,7 +966,7 @@ def fit_cohort_panel(
                 f" | {rss_str}" if rss_str else "",
             )
 
-    if nproc <= 1:
+    if nproc <= 1 or backend == "cuda":
         _init_em_worker(inference, read_err)
         run_iterations(lambda tasks: [_run_em_task(t) for t in tasks])
     else:
@@ -1444,6 +1450,9 @@ def joint_call_cohort(
     quality_samples = sum(path is not None and obs_has_quality(path) for path in obs_all)
     base_backend = inference.options.backend(local_haps, ploidy)
     backend = inference.options.backend(local_haps, ploidy, with_priors=bool(quality_samples or alpha_ibd or estimate_alpha))
+    eff_batch = max(1, batch_size)
+    if backend == "cuda" and fragment_samples == 0 and not inference.needs_sample_selection(local_haps):
+        eff_batch = max(eff_batch, min(n_samples, 64))
     model = _model_summary(sample_names, alphas, genetic_map, local_lam, quality_samples, break_rho)
     prep_s = time.perf_counter() - t_start
 
@@ -1460,9 +1469,10 @@ def joint_call_cohort(
     if soft_depth:
         depth_guard_str = f", soft_depth=true, collapsed_weight={collapsed_weight:g}"
     chrom_label = "chrom" if len(sites.chroms) == 1 else "chroms"
+    gpu_str = f" | GPU: {gpu_device_info()}" if backend == "cuda" else ""
     logger.info(
         "[call] Cohort: samples=%d, sites=%s (%d %s), ploidy=%dx, K=%d (window_haps=%d, window_states=%s) | "
-        "backend=%s | chunk_size=%d, overlap=%d | fragment_samples=%d%s",
+        "backend=%s%s | chunk_size=%d, overlap=%d | fragment_samples=%d%s",
         n_samples,
         f"{len(sites):,}",
         len(sites.chroms),
@@ -1472,6 +1482,7 @@ def joint_call_cohort(
         local_haps,
         f"{window_states:,}",
         backend,
+        gpu_str,
         eff_chunk,
         overlap,
         fragment_samples,
@@ -1481,7 +1492,7 @@ def joint_call_cohort(
         "[call] Params: threads=%d, batch_size=%d | lam=%g, theta=%.4f, read_err=%g, seq_err=%g | "
         "emission=%s (rho=%.4f, ref_bias=%.4f%s)%s",
         nproc,
-        batch_size,
+        eff_batch,
         lam,
         effective_theta,
         read_err,
@@ -1494,8 +1505,8 @@ def joint_call_cohort(
     )
 
     sample_idx_batches = [
-        list(range(i, min(n_samples, i + max(1, batch_size))))
-        for i in range(0, n_samples, max(1, batch_size))
+        list(range(i, min(n_samples, i + eff_batch)))
+        for i in range(0, n_samples, eff_batch)
     ]
     hmm_s = 0.0
     sv_s = 0.0
@@ -1623,7 +1634,7 @@ def joint_call_cohort(
                             ctx_root = Path(workers.enter_context(tempfile.TemporaryDirectory(
                                 prefix="polydose_call_", dir=str(work_dir) if work_dir else None,
                             )))
-                            if nproc <= 1:
+                            if nproc <= 1 or backend == "cuda":
                                 _init_call_worker(inference, read_err)
                             else:
                                 pool = workers.enter_context(Pool(

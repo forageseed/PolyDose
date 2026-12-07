@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 
 from . import __version__
+from ._hmm_gpu import gpu_available, gpu_device_info
 from ._hmm_rust import rust_abi_version, rust_available, rust_library_path
 from ._inference import DEFAULT_BEAM_MASS, DEFAULT_BEAM_STATES, InferenceOptions
 from .build_panel import build_panel_from_assemblies, build_panel_from_pafs
@@ -121,8 +122,8 @@ def _add_hmm_args(ap: argparse.ArgumentParser, *, can_estimate_copy_mismatch: bo
     ap.add_argument("--overlap", type=int, default=200, help="Flanking overlap SNPs per chunk edge (default: 200)")
     ap.add_argument("--batch-size", type=int, default=4, help="Samples per worker batch (default: 4)")
     ap.add_argument("--threads", type=int, default=4, help="Worker processes for EM and HMM calling (default: 4)")
-    ap.add_argument("--hmm-engine", choices=["auto", "python", "rust"], default="auto",
-                    help="Exact HMM backend (auto uses Rust when available)")
+    ap.add_argument("--hmm-engine", choices=["auto", "python", "rust", "gpu", "cuda"], default="auto",
+                    help="Exact HMM backend (auto uses Rust when available; gpu/cuda uses PyTorch CUDA)")
     ap.add_argument("--max-panel-haps", type=int,
                     help="Window haplotype limit (auto uses 16 when the full space exceeds 15000 states; 0 disables)")
     ap.add_argument("--beam-max-states", type=int,

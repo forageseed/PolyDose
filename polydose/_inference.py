@@ -8,6 +8,7 @@ from typing import Sequence
 
 import numpy as np
 
+from ._hmm_gpu import TorchHMM, gpu_available
 from ._hmm_rust import RustHMM, call_rust_beam, rust_abi_version, rust_available, rust_priors_available
 from .emission import EmissionParams, count_evidence
 from .hmm import (
@@ -46,8 +47,10 @@ class InferenceOptions:
     estimate_copy_mismatch: bool = False
 
     def __post_init__(self) -> None:
-        if self.engine not in {"auto", "python", "rust"}:
-            raise ValueError("HMM engine must be auto, python, or rust")
+        if self.engine == "gpu":
+            object.__setattr__(self, "engine", "cuda")
+        if self.engine not in {"auto", "python", "rust", "cuda"}:
+            raise ValueError("HMM engine must be auto, python, rust, gpu, or cuda")
         if self.max_panel_haps is not None and self.max_panel_haps < 0:
             raise ValueError("max_panel_haps must be nonnegative (0 disables preselection)")
         if self.beam_max_states is not None and self.beam_max_states < 1:
@@ -78,6 +81,17 @@ class InferenceOptions:
         return num_states(h, ploidy) > state_limit
 
     def backend(self, h: int, ploidy: int, *, with_priors: bool = False) -> str:
+        if self.engine == "cuda":
+            if not gpu_available():
+                raise RuntimeError(
+                    "GPU HMM is unavailable (requires PyTorch with CUDA). "
+                    "Use --hmm-engine auto, rust, or python."
+                )
+            if self.use_beam(h, ploidy):
+                raise RuntimeError(
+                    "GPU HMM currently supports exact state spaces only (increase --beam-max-states / reduce --max-panel-haps, or use --hmm-engine auto)."
+                )
+            return "cuda"
         if self.engine == "rust" and not rust_available():
             raise RuntimeError(
                 "Rust HMM is unavailable. Build with cargo build --release "
@@ -110,6 +124,11 @@ def _python_membership(h: int, ploidy: int) -> np.ndarray:
 @lru_cache(maxsize=4)
 def _rust_kernel(h: int, ploidy: int) -> RustHMM:
     return RustHMM(h, ploidy)
+
+
+@lru_cache(maxsize=4)
+def _gpu_kernel(h: int, ploidy: int) -> TorchHMM:
+    return TorchHMM(h, ploidy)
 
 
 def _store_anchor_rows(output: StatePosteriors, anchors, states, smoothed) -> None:
@@ -158,11 +177,12 @@ class ChunkInference:
         h = panel.shape[1]
         if state_posteriors is not None and len(state_posteriors) != alt.shape[1]:
             raise ValueError("Expected one anchor mapping per sample")
-        if self.options.backend(h, self.ploidy, with_priors=bool(alpha_ibd)) == "rust":
+        backend = self.options.backend(h, self.ploidy, with_priors=bool(alpha_ibd))
+        if backend in ("rust", "cuda"):
             anchors = tuple(state_posteriors[0]) if state_posteriors else None
             if anchors is not None and any(tuple(mapping) != anchors for mapping in state_posteriors):
                 raise ValueError("Batched anchor mappings must request the same sites in order")
-            kernel = _rust_kernel(h, self.ploidy)
+            kernel = _gpu_kernel(h, self.ploidy) if backend == "cuda" else _rust_kernel(h, self.ploidy)
             result = kernel.call_site(
                 alt, depth, panel, rho, seq_err=self.seq_err, unif=self.unif, likelihoods=likelihoods,
                 anchor_sites=anchors, alpha_ibd=alpha_ibd,
@@ -181,9 +201,10 @@ class ChunkInference:
 
     def _reads_exact(self, obs, alt, depth, xr, xs, rho, read_err, likelihoods, state_posteriors, *, qual=None, alpha_ibd=None):
         h = xs.shape[1]
-        if self.options.backend(h, self.ploidy, with_priors=qual is not None or bool(alpha_ibd)) == "rust":
+        backend = self.options.backend(h, self.ploidy, with_priors=qual is not None or bool(alpha_ibd))
+        if backend in ("rust", "cuda"):
             anchors = tuple(state_posteriors) if state_posteriors is not None else None
-            kernel = _rust_kernel(h, self.ploidy)
+            kernel = _gpu_kernel(h, self.ploidy) if backend == "cuda" else _rust_kernel(h, self.ploidy)
             result = kernel.call_reads(
                 *obs, alt, depth, xr, xs, rho, read_err=read_err, seq_err=self.seq_err, unif=self.unif,
                 likelihoods=likelihoods, anchor_sites=anchors, qual=qual, alpha_ibd=alpha_ibd,
@@ -262,6 +283,9 @@ class ChunkInference:
     def _em_reads(self, obs, panel, rho, read_err, *, qual=None, alpha_ibd=None):
         h = panel.shape[1]
         backend = self.options.backend(h, self.ploidy, with_priors=qual is not None or bool(alpha_ibd))
+        if backend == "cuda":
+            return _gpu_kernel(h, self.ploidy).em_reads(*obs, panel, rho, read_err=read_err, unif=self.unif,
+                                                       qual=qual, alpha_ibd=alpha_ibd)
         if backend == "rust" and (rust_abi_version() or 0) >= 3:
             return _rust_kernel(h, self.ploidy).em_reads(*obs, panel, rho, read_err=read_err, unif=self.unif,
                                                        qual=qual, alpha_ibd=alpha_ibd)
@@ -273,7 +297,12 @@ class ChunkInference:
 
     def _em_exact(self, alt, depth, panel, rho, likelihoods, *, alpha_ibd=None):
         h = panel.shape[1]
-        if self.options.backend(h, self.ploidy, with_priors=bool(alpha_ibd)) == "rust":
+        backend = self.options.backend(h, self.ploidy, with_priors=bool(alpha_ibd))
+        if backend == "cuda":
+            return _gpu_kernel(h, self.ploidy).em_batch(
+                alt, depth, panel, rho, seq_err=self.seq_err, unif=self.unif, likelihoods=likelihoods, alpha_ibd=alpha_ibd,
+            )
+        if backend == "rust":
             return _rust_kernel(h, self.ploidy).em_batch(
                 alt, depth, panel, rho, seq_err=self.seq_err, unif=self.unif, likelihoods=likelihoods, alpha_ibd=alpha_ibd,
             )
