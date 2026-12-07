@@ -109,56 +109,66 @@ def _get_triton_kernels():
         HAS_PRIOR: tl.constexpr,
         FRAG_FALLBACK: tl.constexpr,
     ):
-        pid = tl.program_id(0)
-        row_off = pid * stride_buf
-        e_base = pid * stride_eb
-        a_base = pid * stride_ab
+        pid = tl.program_id(0).to(tl.int64)
+        s_eb = tl.zeros((), dtype=tl.int64) + stride_eb
+        s_et = tl.zeros((), dtype=tl.int64) + stride_et
+        s_ab = tl.zeros((), dtype=tl.int64) + stride_ab
+        s_at = tl.zeros((), dtype=tl.int64) + stride_at
+        s_buf = tl.zeros((), dtype=tl.int64) + stride_buf
+        row_off = pid * s_buf
+        e_base = pid * s_eb
+        a_base = pid * s_ab
         offs_0 = tl.arange(0, BLOCK_S)
+        unif_val = tl.full((BLOCK_S,), 1.0 / KST, dtype=tl.float32)
+        ones_val = tl.full((BLOCK_S,), 1.0, dtype=tl.float32)
 
         for t in range(T):
-            r_t = tl.load(rho_ptr + t)
+            t64 = tl.zeros((), dtype=tl.int64) + t
+            r_t = tl.load(rho_ptr + t64)
             use_init = (t == 0) if IS_FIRST_CHUNK else False
-            total = 0.0
+            total = tl.full((), 0.0, dtype=tl.float32)
             for s0 in range(0, KST, BLOCK_S):
                 s = s0 + offs_0
+                s64 = s.to(tl.int64)
                 m = s < KST
                 if use_init:
                     if HAS_PRIOR:
                         pred = tl.load(prior_ptr + s, mask=m, other=0.0)
                     else:
-                        pred = tl.where(m, 1.0 / KST, 0.0)
+                        pred = tl.where(m, unif_val, 0.0)
                 elif r_t == 0.0:
-                    pred = tl.load(prev_ptr + row_off + s, mask=m, other=0.0)
+                    pred = tl.load(prev_ptr + row_off + s64, mask=m, other=0.0)
                 else:
                     deg = tl.load(deg_ptr + s, mask=m, other=0)
                     spmm = tl.zeros((BLOCK_S,), dtype=tl.float32)
                     for k in range(MAX_DEG):
                         nb_mask = m & (k < deg)
-                        nb_idx = tl.load(nbr_ptr + k * KST + s, mask=nb_mask, other=0)
+                        nb_idx = tl.load(nbr_ptr + k * KST + s, mask=nb_mask, other=0).to(tl.int64)
                         spmm += tl.load(prev_s_ptr + row_off + nb_idx, mask=nb_mask, other=0.0)
-                    prev_v = tl.load(prev_ptr + row_off + s, mask=m, other=0.0)
+                    prev_v = tl.load(prev_ptr + row_off + s64, mask=m, other=0.0)
                     if HAS_PRIOR:
                         pr = tl.load(prior_ptr + s, mask=m, other=0.0)
                         jmp = unif * pr
                     else:
                         jmp = unif / KST
                     pred = (1.0 - r_t) * prev_v + r_t * ((1.0 - unif) * spmm + jmp)
-                ev = tl.load(e_ptr + e_base + t * stride_et + s, mask=m, other=0.0)
+                ev = tl.load(e_ptr + e_base + t64 * s_et + s64, mask=m, other=0.0)
                 x = ev * pred
                 if FRAG_FALLBACK:
-                    tl.store(pred_ptr + row_off + s, pred, mask=m)
-                tl.store(next_ptr + row_off + s, x, mask=m)
+                    tl.store(pred_ptr + row_off + s64, pred, mask=m)
+                tl.store(next_ptr + row_off + s64, x, mask=m)
                 total += tl.sum(x, axis=0)
 
             if FRAG_FALLBACK:
                 if total <= 0.0:
-                    total_p = 0.0
+                    total_p = tl.full((), 0.0, dtype=tl.float32)
                     for s0 in range(0, KST, BLOCK_S):
                         s = s0 + offs_0
+                        s64 = s.to(tl.int64)
                         m = s < KST
-                        pred_saved = tl.load(pred_ptr + row_off + s, mask=m, other=0.0)
-                        tl.store(e_ptr + e_base + t * stride_et + s, 1.0, mask=m)
-                        tl.store(next_ptr + row_off + s, pred_saved, mask=m)
+                        pred_saved = tl.load(pred_ptr + row_off + s64, mask=m, other=0.0)
+                        tl.store(e_ptr + e_base + t64 * s_et + s64, ones_val, mask=m)
+                        tl.store(next_ptr + row_off + s64, pred_saved, mask=m)
                         total_p += tl.sum(pred_saved, axis=0)
                     total = total_p
 
@@ -166,12 +176,13 @@ def _get_triton_kernels():
             inv_tot = 1.0 / tl.maximum(total, 1e-30)
             for s0 in range(0, KST, BLOCK_S):
                 s = s0 + offs_0
+                s64 = s.to(tl.int64)
                 m = s < KST
-                xn = tl.load(next_ptr + row_off + s, mask=m, other=0.0) * inv_tot
+                xn = tl.load(next_ptr + row_off + s64, mask=m, other=0.0) * inv_tot
                 inv_d = tl.load(inv_deg_ptr + s, mask=m, other=0.0)
-                tl.store(alpha_ptr + a_base + t * stride_at + s, xn, mask=m)
-                tl.store(prev_ptr + row_off + s, xn, mask=m)
-                tl.store(prev_s_ptr + row_off + s, xn * inv_d, mask=m)
+                tl.store(alpha_ptr + a_base + t64 * s_at + s64, xn, mask=m)
+                tl.store(prev_ptr + row_off + s64, xn, mask=m)
+                tl.store(prev_s_ptr + row_off + s64, xn * inv_d, mask=m)
             tl.debug_barrier()
 
     @triton.jit
@@ -203,29 +214,39 @@ def _get_triton_kernels():
         HAS_PRIOR: tl.constexpr,
         FRAG_FALLBACK: tl.constexpr,
     ):
-        pid = tl.program_id(0)
-        row_off = pid * stride_buf
-        a_base = pid * stride_ab
-        e_base = pid * stride_eb
-        g_base = pid * stride_gb
+        pid = tl.program_id(0).to(tl.int64)
+        s_ab = tl.zeros((), dtype=tl.int64) + stride_ab
+        s_at = tl.zeros((), dtype=tl.int64) + stride_at
+        s_eb = tl.zeros((), dtype=tl.int64) + stride_eb
+        s_et = tl.zeros((), dtype=tl.int64) + stride_et
+        s_gb = tl.zeros((), dtype=tl.int64) + stride_gb
+        s_gt = tl.zeros((), dtype=tl.int64) + stride_gt
+        s_buf = tl.zeros((), dtype=tl.int64) + stride_buf
+        row_off = pid * s_buf
+        a_base = pid * s_ab
+        e_base = pid * s_eb
+        g_base = pid * s_gb
         offs_0 = tl.arange(0, BLOCK_S)
+        unif_val = tl.full((BLOCK_S,), 1.0 / KST, dtype=tl.float32)
 
         for step in range(T):
             t = T - 1 - step
-            g_sum = 0.0
-            g_max = 0.0
-            a_sum = 0.0
-            y_sum = 0.0
+            t64 = tl.zeros((), dtype=tl.int64) + t
+            g_sum = tl.full((), 0.0, dtype=tl.float32)
+            g_max = tl.full((), 0.0, dtype=tl.float32)
+            a_sum = tl.full((), 0.0, dtype=tl.float32)
+            y_sum = tl.full((), 0.0, dtype=tl.float32)
             for s0 in range(0, KST, BLOCK_S):
                 s = s0 + offs_0
+                s64 = s.to(tl.int64)
                 m = s < KST
-                av = tl.load(alpha_ptr + a_base + t * stride_at + s, mask=m, other=0.0)
-                bv = tl.load(beta_ptr + row_off + s, mask=m, other=0.0)
-                ev = tl.load(e_ptr + e_base + t * stride_et + s, mask=m, other=0.0)
+                av = tl.load(alpha_ptr + a_base + t64 * s_at + s64, mask=m, other=0.0)
+                bv = tl.load(beta_ptr + row_off + s64, mask=m, other=0.0)
+                ev = tl.load(e_ptr + e_base + t64 * s_et + s64, mask=m, other=0.0)
                 g = av * bv
                 y = ev * bv
-                tl.store(tmp_ptr + row_off + s, g, mask=m)
-                tl.store(y_ptr + row_off + s, y, mask=m)
+                tl.store(tmp_ptr + row_off + s64, g, mask=m)
+                tl.store(y_ptr + row_off + s64, y, mask=m)
                 g_sum += tl.sum(g, axis=0)
                 if FRAG_FALLBACK:
                     g_max = tl.maximum(g_max, tl.max(g, axis=0))
@@ -237,23 +258,29 @@ def _get_triton_kernels():
                     y_sum += tl.sum(y, axis=0)
 
             tl.debug_barrier()
-            use_a_fallback = (g_max <= 0.0) if FRAG_FALLBACK else False
-            inv_g = 1.0 / tl.maximum(tl.where(use_a_fallback, a_sum, g_sum), 1e-30)
+            if FRAG_FALLBACK:
+                use_a_fallback = g_max <= 0.0
+                denom_g = tl.where(use_a_fallback, a_sum, g_sum)
+            else:
+                use_a_fallback = False
+                denom_g = g_sum
+            inv_g = 1.0 / tl.maximum(denom_g, 1e-30)
             do_step = (t > 0) if IS_FIRST_CHUNK else True
-            r_t = tl.load(rho_ptr + t)
+            r_t = tl.load(rho_ptr + t64)
             jmp = (unif * y_sum) if HAS_PRIOR else ((unif / KST) * y_sum)
-            b_sum = 0.0
+            b_sum = tl.full((), 0.0, dtype=tl.float32)
             for s0 in range(0, KST, BLOCK_S):
                 s = s0 + offs_0
+                s64 = s.to(tl.int64)
                 m = s < KST
                 if use_a_fallback:
-                    gv = tl.load(alpha_ptr + a_base + t * stride_at + s, mask=m, other=0.0)
+                    gv = tl.load(alpha_ptr + a_base + t64 * s_at + s64, mask=m, other=0.0)
                 else:
-                    gv = tl.load(tmp_ptr + row_off + s, mask=m, other=0.0)
-                tl.store(g_ptr + g_base + t * stride_gt + s, gv * inv_g, mask=m)
+                    gv = tl.load(tmp_ptr + row_off + s64, mask=m, other=0.0)
+                tl.store(g_ptr + g_base + t64 * s_gt + s64, gv * inv_g, mask=m)
 
                 if do_step:
-                    yv = tl.load(y_ptr + row_off + s, mask=m, other=0.0)
+                    yv = tl.load(y_ptr + row_off + s64, mask=m, other=0.0)
                     if r_t == 0.0:
                         bn = yv
                     else:
@@ -262,24 +289,28 @@ def _get_triton_kernels():
                         spmm = tl.zeros((BLOCK_S,), dtype=tl.float32)
                         for k in range(MAX_DEG):
                             nb_mask = m & (k < deg)
-                            nb_idx = tl.load(nbr_ptr + k * KST + s, mask=nb_mask, other=0)
+                            nb_idx = tl.load(nbr_ptr + k * KST + s, mask=nb_mask, other=0).to(tl.int64)
                             spmm += tl.load(y_ptr + row_off + nb_idx, mask=nb_mask, other=0.0)
                         bn = (1.0 - r_t) * yv + r_t * ((1.0 - unif) * (inv_d * spmm) + jmp)
-                    tl.store(tmp_ptr + row_off + s, bn, mask=m)
+                    tl.store(tmp_ptr + row_off + s64, bn, mask=m)
                     b_sum += tl.sum(bn, axis=0)
 
             tl.debug_barrier()
             if do_step:
-                b_bad = (b_sum <= 0.0) if FRAG_FALLBACK else False
+                if FRAG_FALLBACK:
+                    b_bad = b_sum <= 0.0
+                else:
+                    b_bad = False
                 inv_b = 1.0 / tl.maximum(b_sum, 1e-30)
                 for s0 in range(0, KST, BLOCK_S):
                     s = s0 + offs_0
+                    s64 = s.to(tl.int64)
                     m = s < KST
                     if b_bad:
-                        bn_norm = tl.where(m, 1.0 / KST, 0.0)
+                        bn_norm = tl.where(m, unif_val, 0.0)
                     else:
-                        bn_norm = tl.load(tmp_ptr + row_off + s, mask=m, other=0.0) * inv_b
-                    tl.store(beta_ptr + row_off + s, bn_norm, mask=m)
+                        bn_norm = tl.load(tmp_ptr + row_off + s64, mask=m, other=0.0) * inv_b
+                    tl.store(beta_ptr + row_off + s64, bn_norm, mask=m)
                 tl.debug_barrier()
 
     return _triton_fwd_chunk_kernel, _triton_bwd_chunk_kernel
