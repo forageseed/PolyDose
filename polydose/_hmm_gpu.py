@@ -66,7 +66,8 @@ def _require_torch():
 
 @functools.lru_cache(maxsize=4)
 def _sparse_transition_support(num_haps: int, ploidy: int):
-    c, nt, n = build_states(num_haps, ploidy)
+    c, nt = build_states(num_haps, ploidy)
+    n = nt.T.tocsr()
     m = build_hap_membership(c, num_haps, ploidy)
     return c, nt.tocoo(), n.tocoo(), m
 

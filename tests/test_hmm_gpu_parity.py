@@ -56,7 +56,8 @@ def test_torch_hmm_matches_reference_exact_methods(alpha_ibd):
     alt = np.minimum(alt, depth)
     custom_lik = rng.uniform(0.05, 1.0, size=(sc, ploidy + 1, b)).astype(np.float32)
 
-    c, nt, n = build_states(h, ploidy)
+    c, nt = build_states(h, ploidy)
+    n = nt.T.tocsr()
     m = build_hap_membership(c, h, ploidy)
     gpu_hmm = TorchHMM(h, ploidy, device=device)
 
