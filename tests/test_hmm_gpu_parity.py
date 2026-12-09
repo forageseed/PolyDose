@@ -219,24 +219,27 @@ def test_gpu_multi_chunk_and_batched_reads_parity(monkeypatch, use_no_triton):
         (empty_u64, empty_u64.astype(np.uint32), empty_u64.astype(np.uint8), None),
     ]
     anchors = (12, 515)
-    ref_batch = []
-    ref_sm = []
-    for j, (fj, sj, aj, qj) in enumerate(obs_list):
-        amap = {anchors[0]: None, anchors[1]: None}
-        rp = call_chunk_reads(
-            fj, sj, aj, alt[:, j], depth[:, j], xr, xs, rho, c, nt, n, ploidy,
-            read_err=0.06, seq_err=0.01, unif=0.05, state_posteriors=amap, qual=qj, alpha_ibd=0.2,
-        )
-        ref_batch.append(rp)
-        ref_sm.append(np.stack([amap[a][1] for a in anchors], axis=0))
+    for frag_rho in (0.0, 0.25):
+        ref_batch = []
+        ref_sm = []
+        for j, (fj, sj, aj, qj) in enumerate(obs_list):
+            amap = {anchors[0]: None, anchors[1]: None}
+            rp = call_chunk_reads(
+                fj, sj, aj, alt[:, j], depth[:, j], xr, xs, rho, c, nt, n, ploidy,
+                read_err=0.06, seq_err=0.01, unif=0.05, state_posteriors=amap, qual=qj, alpha_ibd=0.2,
+                frag_rho=frag_rho,
+            )
+            ref_batch.append(rp)
+            ref_sm.append(np.stack([amap[a][1] for a in anchors], axis=0))
 
-    gpu_posts, gpu_sm = gpu_hmm.call_reads_batch(
-        obs_list, alt, depth, xr, xs, rho,
-        read_err=0.06, seq_err=0.01, unif=0.05, anchor_sites=anchors, alpha_ibd=0.2,
-    )
-    for j in range(b):
-        np.testing.assert_allclose(gpu_posts[:, :, j], ref_batch[j], atol=2e-4, rtol=2e-4)
-        np.testing.assert_allclose(gpu_sm[j], ref_sm[j], atol=2e-4, rtol=2e-4)
+        gpu_posts, gpu_sm = gpu_hmm.call_reads_batch(
+            obs_list, alt, depth, xr, xs, rho,
+            read_err=0.06, seq_err=0.01, unif=0.05, anchor_sites=anchors, alpha_ibd=0.2,
+            frag_rho=frag_rho,
+        )
+        for j in range(b):
+            np.testing.assert_allclose(gpu_posts[:, :, j], ref_batch[j], atol=2e-4, rtol=2e-4)
+            np.testing.assert_allclose(gpu_sm[j], ref_sm[j], atol=2e-4, rtol=2e-4)
 
 
 @pytest.mark.skipif(not HAS_TORCH, reason="PyTorch not installed in this environment")

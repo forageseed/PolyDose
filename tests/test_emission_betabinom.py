@@ -247,3 +247,110 @@ def test_guarded_fragment_call_keeps_phase_and_filters_repeat_observations(tmp_p
     assert guard_accuracy >= 0.95
     assert guard_accuracy > np.mean(site_only[heterozygous] == true_dosage[heterozygous]) + 0.20
     assert np.all(guarded[repeats] == 0) and np.any(unguarded[repeats] != 0)
+
+
+def test_copy_mismatch_estimation_handles_missing_panel_entries(tmp_path: Path) -> None:
+    from polydose._inference import ChunkInference, InferenceOptions
+    from polydose.cohort import _estimate_copy_mismatch_from_flanks
+    from polydose.hmm import prepare_panel_arrays
+    from polydose.panel import load_sites
+
+    rng = np.random.default_rng(77123)
+    n_sites, n_haps, n_samples = 240, 5, 4
+    sites_path = tmp_path / "sites.tsv"
+    sites_path.write_text(
+        "".join(f"chr1\t{1 + 100 * i}\tA\tG\n" for i in range(n_sites)), encoding="ascii",
+    )
+    sites = load_sites(sites_path)
+    panel = rng.integers(0, 2, size=(n_sites, n_haps)).astype(np.float32)
+    # Give every SNP one NaN haplotype (never h0..h3 so copied haplotypes remain binary).
+    panel[:, 4] = np.nan
+    xr, xs = prepare_panel_arrays(q_mat=None, panel_mat=panel, theta=0.05)
+
+    true_theta = 0.09
+    paths = []
+    for s in range(n_samples):
+        copies = panel[:, rng.choice(4, size=4, replace=True)]
+        nominal = copies.sum(axis=1).astype(np.int64)
+        actual = rng.binomial(nominal, 1.0 - true_theta) + rng.binomial(4 - nominal, true_theta)
+        dp = rng.integers(8, 16, size=n_sites)
+        alt = rng.binomial(dp, 0.01 + 0.98 * actual / 4.0)
+        p = tmp_path / f"s{s}.counts.npz"
+        np.savez(p, ref=(dp - alt).astype(np.uint32), alt=alt.astype(np.uint32))
+        paths.append(p)
+
+    inf = ChunkInference(InferenceOptions(engine="rust", estimate_copy_mismatch=True), 4, 0.01, 0.05)
+    fitted = _estimate_copy_mismatch_from_flanks(
+        inf, sites, xr, xs, paths, lam=1e-4, theta=0.01, median_depths=None,
+    )
+    assert abs(fitted - true_theta) < 0.035
+    assert fitted != pytest.approx(0.01)
+
+
+def test_fragment_tempering_prevents_localized_burst_switch_and_matches_rust() -> None:
+    from polydose.hmm import build_states, call_chunk_reads
+
+    n, h, ploidy = 40, 4, 4
+    # Copied haplotypes: (0, 0, 1, 2). Each 3-SNP flanking block has distinct haplotype patterns
+    # ([1,0,0], [0,1,0], [0,0,1], [0,1,1]) so flanks uniquely anchor (0,0,1,2).
+    # Zero-depth interior site 19 has panel[19]=[1,0,1,0] -> true dosage 3.
+    # At burst sites [18, 20], panel=[0,1,0,1] gives true dosage 1 (AF=0.25), while a 25-read ALT
+    # burst per site pulls un-tempered HMM to switch toward h3/h1 across [18..20], dragging site 19 < 3.
+    panel = np.zeros((n, h), dtype=np.float32)
+    for start in range(0, 18, 3):
+        panel[start, 0] = 1.0
+        panel[start + 1, 1] = 1.0
+        panel[start + 2, 2] = 1.0
+        panel[start + 1, 3] = 1.0
+        panel[start + 2, 3] = 1.0
+    for start in range(21, 39, 3):
+        panel[start, 0] = 1.0
+        panel[start + 1, 1] = 1.0
+        panel[start + 2, 2] = 1.0
+        panel[start + 1, 3] = 1.0
+        panel[start + 2, 3] = 1.0
+    panel[18, [1, 3]] = 1.0
+    panel[19, [0, 2]] = 1.0
+    panel[20, [1, 3]] = 1.0
+    xr = np.where(panel > 0.5, 0.99, 0.01).astype(np.float32)
+    xs = np.where(panel > 0.5, 0.95, 0.05).astype(np.float32)
+    rho = np.full(n, 0.001, dtype=np.float32)
+    rho[0] = 0.0
+
+    rows = []
+    fid = 0
+    for start in (*range(0, 18, 3), *range(21, 39, 3)):
+        for hap in (0, 0, 1, 2):
+            for off in range(3):
+                rows.append((fid, start + off, 1 if panel[start + off, hap] > 0.5 else 0))
+            fid += 1
+    # Localized discordant 25-read burst at each of [18, 20] (total 50 fragments pulling 2 -> 3).
+    for s_idx in (18, 20):
+        for _ in range(25):
+            rows.append((fid, s_idx, 1))
+            fid += 1
+    frag, loc, allele = np.asarray(rows).T
+    depth = np.bincount(loc, minlength=n).astype(np.float32)
+    alt = np.bincount(loc, weights=allele, minlength=n).astype(np.float32)
+    assert depth[19] == 0.0
+
+    c, nt = build_states(h, ploidy)
+    nmat = nt.T.tocsr()
+    rust = RustHMM(h, ploidy)
+
+    unt_py = call_chunk_reads(
+        frag, loc, allele, alt, depth, xr, xs, rho, c, nt, nmat, ploidy, frag_rho=0.0,
+    )
+    unt_rs = rust.call_reads(frag, loc, allele, alt, depth, xr, xs, rho, frag_rho=0.0)
+    np.testing.assert_allclose(unt_rs, unt_py, atol=1e-5, rtol=0.0)
+
+    tmp_py = call_chunk_reads(
+        frag, loc, allele, alt, depth, xr, xs, rho, c, nt, nmat, ploidy, frag_rho=0.25,
+    )
+    tmp_rs = rust.call_reads(frag, loc, allele, alt, depth, xr, xs, rho, frag_rho=0.25)
+    np.testing.assert_allclose(tmp_rs, tmp_py, atol=1e-5, rtol=0.0)
+
+    # Un-tempered HMM breaks across [18..20] and drags zero-depth site 19 down from dosage 3.
+    # Tempered HMM (frag_rho=0.25) bounds the burst pull so site 19 retains dosage 3.
+    assert unt_rs[19].argmax() < 3
+    assert tmp_rs[19].argmax() == 3

@@ -9,7 +9,13 @@ from functools import lru_cache
 import numpy as np
 from scipy.special import xlogy
 
-from .hmm import DEFAULT_READ_ERR, _fragment_em_at, _fragment_likelihoods, prepare_observations
+from .hmm import (
+    DEFAULT_READ_ERR,
+    _fragment_em_at,
+    _fragment_likelihoods,
+    _fragment_site_scale,
+    prepare_observations,
+)
 from .model_priors import _CopyPrior, _validate_alpha, phred_to_error
 from .panel_select import _fit_copy_state, _window_geometry
 
@@ -303,6 +309,7 @@ def call_chunk_pruned(
     collect_em: bool = False,
     qual: np.ndarray | None = None,
     alpha_ibd: float | None = None,
+    frag_rho: float = 0.0,
 ) -> np.ndarray | tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Smooth dosage on a sequence of retained multiset states.
 
@@ -382,6 +389,8 @@ def call_chunk_pruned(
             initial = np.union1d(initial, diagonal)
             proposals = [np.union1d(guide, diagonal) for guide in proposals]
 
+    frag_scale = _fragment_site_scale(depth, frag_rho) if obs is not None else None
+
     def step(t: int, previous: _Frame | None) -> tuple[_Frame, int, float]:
         if previous is None:
             codes = initial
@@ -397,7 +406,8 @@ def call_chunk_pruned(
             at = read_order[bounds[t] : bounds[t + 1]]
             mixture = np.maximum(relative[at][:, states].mean(2), 1e-30)
             log_emission = np.log(mixture).sum(axis=0)
-            emission = np.exp(log_emission - log_emission.max())
+            scale = 1.0 if frag_scale is None else float(frag_scale[t])
+            emission = np.exp((log_emission - log_emission.max()) * scale)
         weight = predict * emission
         keep, retained = _retain(weight, capacity, beam_mass)
         return _Frame(codes[keep], _normalize(weight[keep]), emission[keep]), len(codes), retained

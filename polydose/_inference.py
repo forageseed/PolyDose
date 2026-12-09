@@ -70,6 +70,10 @@ class InferenceOptions:
     def needs_count_likelihoods(self) -> bool:
         return self.max_depth_ratio is not None or self.emission != EmissionParams()
 
+    @property
+    def frag_rho(self) -> float:
+        return self.emission.rho if self.emission.model == "betabinom" else 0.0
+
     def panel_haps(self, h: int, ploidy: int) -> int:
         limit = self.max_panel_haps
         if limit is None:
@@ -162,11 +166,13 @@ class ChunkInference:
     ):
         backend = self.options.backend(panel.shape[1], self.ploidy, with_priors=qual is not None or bool(alpha_ibd))
         call = call_rust_beam if backend == "beam-rust" else call_chunk_pruned
+        extra = {"frag_rho": self.options.frag_rho} if backend == "beam-python" and obs is not None else {}
         return call(
             alt, depth, panel, rho, self.ploidy, seq_err=self.seq_err, unif=self.unif,
             beam_max_states=self.options.beam_capacity, beam_mass=self.options.beam_mass,
             likelihoods=likelihoods, obs=obs, xr=xr, read_err=read_err,
             state_posteriors=state_posteriors, collect_em=collect_em, qual=qual, alpha_ibd=alpha_ibd,
+            **extra,
         )
 
     def _site_exact(
@@ -208,6 +214,7 @@ class ChunkInference:
             result = kernel.call_reads(
                 *obs, alt, depth, xr, xs, rho, read_err=read_err, seq_err=self.seq_err, unif=self.unif,
                 likelihoods=likelihoods, anchor_sites=anchors, qual=qual, alpha_ibd=alpha_ibd,
+                frag_rho=self.options.frag_rho,
             )
             if anchors is None:
                 return result
@@ -218,6 +225,7 @@ class ChunkInference:
         return call_chunk_reads(
             *obs, alt, depth, xr, xs, rho, c, nt, n, self.ploidy, read_err, self.seq_err, self.unif,
             likelihoods=likelihoods, state_posteriors=state_posteriors, qual=qual, alpha_ibd=alpha_ibd,
+            frag_rho=self.options.frag_rho,
         )
 
     def prepare_reads_sample(
@@ -264,6 +272,7 @@ class ChunkInference:
                 obs_list, alt, depth, xr, xs, rho,
                 read_err=read_err, seq_err=self.seq_err, unif=self.unif,
                 likelihoods=likelihoods, anchor_sites=anchors, alpha_ibd=alpha_ibd,
+                frag_rho=self.options.frag_rho,
             )
             if anchors is None:
                 return result

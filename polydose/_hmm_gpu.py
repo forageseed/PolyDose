@@ -12,6 +12,7 @@ from .hmm import (
     DEFAULT_SEQ_ERR,
     DEFAULT_UNIF,
     _dosage_freq_logs,
+    _fragment_site_scale,
     _initial_prior,
     build_hap_membership,
     build_states,
@@ -536,6 +537,7 @@ class TorchHMM:
         likelihoods: np.ndarray | None = None,
         anchor_sites: Sequence[int] | None = None,
         alpha_ibd: float | None = None,
+        frag_rho: float = 0.0,
     ):
         torch = self.torch
         alt_np = np.asarray(alt)
@@ -744,7 +746,9 @@ class TorchHMM:
                 torch.cuda.empty_cache()
         return num_np, den_np
 
-    def _fragment_logprob_and_emissions(self, obs_frag, obs_site, obs_allele, q_dev, read_err: float, errors):
+    def _fragment_logprob_and_emissions(
+        self, obs_frag, obs_site, obs_allele, q_dev, read_err: float, errors, *, site_scale_dev=None,
+    ):
         torch = self.torch
         sc = q_dev.shape[0]
         if len(obs_frag) == 0:
@@ -784,6 +788,8 @@ class TorchHMM:
             log_site = torch.log(rel[:, self.c_dev].mean(dim=2).clamp_min_(1e-30)) + peak
             log_e.index_add_(0, anchors_dev[s0:s1], log_site)
         log_e -= log_e.amax(dim=1, keepdim=True)
+        if site_scale_dev is not None:
+            log_e *= site_scale_dev[:, None]
         emissions = torch.exp(log_e)
         return (
             torch.tensor(starts_np, dtype=torch.int64, device=self.device),
@@ -953,6 +959,7 @@ class TorchHMM:
         anchor_sites: Sequence[int] | None = None,
         qual: np.ndarray | None = None,
         alpha_ibd: float | None = None,
+        frag_rho: float = 0.0,
     ):
         post_b = self.call_reads_batch(
             [(obs_frag, obs_site_local, obs_allele, qual)],
@@ -967,6 +974,7 @@ class TorchHMM:
             likelihoods=None if likelihoods is None else np.asarray(likelihoods)[:, :, None],
             anchor_sites=anchor_sites,
             alpha_ibd=alpha_ibd,
+            frag_rho=frag_rho,
         )
         if anchor_sites is None:
             return post_b[:, :, 0]
@@ -988,6 +996,7 @@ class TorchHMM:
         likelihoods: np.ndarray | None = None,
         anchor_sites: Sequence[int] | None = None,
         alpha_ibd: float | None = None,
+        frag_rho: float = 0.0,
     ):
         torch = self.torch
         alt_np = np.asarray(alt)
@@ -1026,8 +1035,13 @@ class TorchHMM:
                 b_cur = b1 - b0
                 emissions_b = torch.empty((b_cur, sc, self.num_states), dtype=torch.float32, device=self.device)
                 for idx_local, (obs_f, obs_s, obs_a, errors) in enumerate(prepared_obs[b0:b1]):
+                    scale_np = _fragment_site_scale(depth_np[:, b0 + idx_local], frag_rho)
+                    scale_dev = (
+                        None if scale_np is None
+                        else torch.tensor(scale_np, dtype=torch.float32, device=self.device)
+                    )
                     emissions_b[idx_local] = self._fragment_logprob_and_emissions(
-                        obs_f, obs_s, obs_a, xr_dev, read_err, errors
+                        obs_f, obs_s, obs_a, xr_dev, read_err, errors, site_scale_dev=scale_dev,
                     )[-1]
                 gamma_b = self._smooth_fragment_states_batch(emissions_b, rho_np, unif, prior_dev)
                 del emissions_b

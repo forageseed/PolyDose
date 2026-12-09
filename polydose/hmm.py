@@ -300,7 +300,18 @@ def _fragment_likelihoods(obs_frag, obs_site, obs_allele, q, read_err, *, errors
     return starts, sizes, anchors, np.add.reduceat(lp.astype(np.float32), starts, axis=0)
 
 
-def _fragment_emissions(sites, states, anchors, log_prob):
+def _fragment_site_scale(depth: np.ndarray, frag_rho: float) -> np.ndarray | None:
+    """Return Beta-Binomial tempering weights for site-anchored fragment log-emissions."""
+    rho = float(frag_rho)
+    if rho <= 0.0:
+        return None
+    if rho >= 1.0:
+        raise ValueError("frag_rho must lie in [0, 1)")
+    dp = np.maximum(np.asarray(depth, dtype=np.float32), 0.0)
+    return (1.0 / (1.0 + rho * np.maximum(dp - 1.0, 0.0))).astype(np.float32)
+
+
+def _fragment_emissions(sites, states, anchors, log_prob, *, site_scale=None):
     logE = np.zeros((sites, len(states)), dtype=np.float32)
     block = max(1000, int(7.75e7 / len(states)))
     for start in range(0, len(log_prob), block):
@@ -310,6 +321,8 @@ def _fragment_emissions(sites, states, anchors, log_prob):
         log_site = np.log(np.maximum(relative[:, states].mean(2), 1e-30)) + peak
         np.add.at(logE, anchors[start : start + block], log_site)
     logE -= logE.max(1, keepdims=True)
+    if site_scale is not None:
+        logE *= site_scale[:, None]
     return np.exp(logE, out=logE)
 
 
@@ -430,6 +443,7 @@ def call_chunk_reads(
     state_posteriors: dict[int, tuple[np.ndarray, np.ndarray] | None] | None = None,
     qual: np.ndarray | None = None,
     alpha_ibd: float | None = None,
+    frag_rho: float = 0.0,
 ) -> np.ndarray:
     """Smooth copy states from fragments and condition site dosage on the counts."""
     errors = None
@@ -439,7 +453,9 @@ def call_chunk_reads(
         )
         errors = phred_to_error(qual).astype(np.float32)
     _, _, anchors, log_prob = _fragment_likelihoods(obs_frag, obs_site_local, obs_allele, Xr_chunk, read_err, errors=errors)
-    emissions = _fragment_emissions(len(Xr_chunk), C, anchors, log_prob)
+    emissions = _fragment_emissions(
+        len(Xr_chunk), C, anchors, log_prob, site_scale=_fragment_site_scale(depth_t, frag_rho),
+    )
     prior = _initial_prior(C, Xr_chunk.shape[1], alpha_ibd)
     lf, l1f = _dosage_freq_logs(ploidy, seq_err)
     post = np.empty((len(Xs_chunk), ploidy + 1), dtype=np.float32)

@@ -275,6 +275,23 @@ pub unsafe extern "C" fn pd_hmm_reads_with_priors(
     read_err: f32, unif: f32, post: *mut f32, anchor_sites: *const usize, anchors: usize,
     anchor_post: *mut f32, alpha_ibd: f64, errors: *const f32,
 ) -> i32 {
+    unsafe {
+        pd_hmm_reads_tempered(
+            model, sites, observations, obs_frag, obs_site, obs_allele, xr, xs, rho, likelihood,
+            read_err, unif, post, anchor_sites, anchors, anchor_post, alpha_ibd, errors, std::ptr::null(),
+        )
+    }
+}
+
+/// # Safety
+/// Same as pd_hmm_reads_with_priors; non-null site_scale addresses `sites` f32 tempering weights.
+#[no_mangle]
+pub unsafe extern "C" fn pd_hmm_reads_tempered(
+    model: *const Model, sites: usize, observations: usize, obs_frag: *const u64, obs_site: *const u64,
+    obs_allele: *const u8, xr: *const f32, xs: *const f32, rho: *const f32, likelihood: *const f32,
+    read_err: f32, unif: f32, post: *mut f32, anchor_sites: *const usize, anchors: usize,
+    anchor_post: *mut f32, alpha_ibd: f64, errors: *const f32, site_scale: *const f32,
+) -> i32 {
     caught(|| {
         let model = unsafe { &*model };
         let cells = sites * model.haps;
@@ -287,12 +304,14 @@ pub unsafe extern "C" fn pd_hmm_reads_with_priors(
         let obs_site = unsafe { input(obs_site, observations) };
         let obs_allele = unsafe { input(obs_allele, observations) };
         let errors = unsafe { read_errors(errors, observations) };
+        let scale = if site_scale.is_null() { None } else { Some(unsafe { input(site_scale, sites) }) };
         let post = unsafe { output(post, out_cells) };
         let anchor_sites = unsafe { input(anchor_sites, anchors) };
         validate_anchors(anchor_sites, sites);
         let anchor_post = unsafe { output(anchor_post, anchors * model.len()) };
         let panel = Panel::new(model, xs, false);
-        let reads = Reads::new(model.haps, xr, obs_frag, obs_site, obs_allele, read_err, errors);
+        let reads = Reads::new(model.haps, xr, obs_frag, obs_site, obs_allele, read_err, errors)
+            .with_site_scale(scale);
         let prior = CopyPrior::exact(model, alpha_ibd);
         let Output::Post(sample_post) = run_sample(
             &panel, likelihood, rho, 1, 0, unif, Mode::Read(&reads), anchor_sites, anchor_post, prior.as_deref(),

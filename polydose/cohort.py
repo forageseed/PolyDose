@@ -725,13 +725,26 @@ def _estimate_copy_mismatch_from_flanks(
     median_depths: np.ndarray | None,
     rho_profile: np.ndarray | None = None,
 ) -> float:
-    """Profile theta against the counts on masked sites with fully known panel dosage."""
-    copied, reads = [], []
+    """Profile theta against the counts on masked sites with known copied panel dosage."""
+    strict_copied, strict_reads = [], []
+    partial_copied, partial_reads = [], []
+    fallback_copied, fallback_reads = [], []
     for window, alt, depth, rho, med in _pilot_count_windows(sites, counts_paths, lam, median_depths, rho_profile):
         reference = reference_panel[window]
-        held = np.arange(2, len(alt), 5)
-        hard = reference[held]
-        held = held[np.all((hard == 0.0) | (hard == 1.0), axis=1)]
+        base_held = np.arange(2, len(alt), 5)
+        hard = reference[base_held]
+        strict_mask = np.all((hard == 0.0) | (hard == 1.0), axis=1)
+        if np.any(strict_mask):
+            held = base_held[strict_mask]
+            use_strict = True
+        else:
+            frac_known = np.mean((hard == 0.0) | (hard == 1.0), axis=1)
+            mask_80 = frac_known >= 0.80
+            cand = mask_80 if np.any(mask_80) else (frac_known >= 0.50)
+            held = base_held[cand]
+            use_strict = False
+        if not len(held):
+            continue
         eval_depth = depth[held]
         covered = eval_depth > 0
         if inference.options.max_depth_ratio is not None:
@@ -748,11 +761,28 @@ def _estimate_copy_mismatch_from_flanks(
             alt[held], eval_depth, inference.ploidy,
             seq_err=inference.seq_err, params=inference.options.emission,
         )
-        copied.append(prior.transpose(0, 2, 1)[covered])
-        reads.append(likelihood.transpose(0, 2, 1)[covered])
+        p_t = prior.transpose(0, 2, 1)
+        r_t = likelihood.transpose(0, 2, 1)
+        if use_strict:
+            strict_copied.append(p_t[covered])
+            strict_reads.append(r_t[covered])
+        else:
+            confident = covered & (prior.max(axis=1) >= 0.90)
+            if np.any(confident):
+                partial_copied.append(p_t[confident])
+                partial_reads.append(r_t[confident])
+            else:
+                fallback_copied.append(p_t[covered])
+                fallback_reads.append(r_t[covered])
+    if strict_copied:
+        copied, reads = strict_copied, strict_reads
+    elif partial_copied:
+        copied, reads = partial_copied, partial_reads
+    else:
+        copied, reads = fallback_copied, fallback_reads
     if not copied:
         logger.warning(
-            "[emission] no covered pilot SNPs with a binary reference across all haplotypes; "
+            "[emission] no covered pilot SNPs with known copied haplotypes; "
             "using supplied copy mismatch theta=%.6f",
             theta,
         )

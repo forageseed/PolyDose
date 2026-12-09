@@ -268,6 +268,7 @@ pub struct Fragment {
 
 pub struct Reads {
     fragments: Vec<Vec<Fragment>>,
+    site_scale: Option<Vec<f32>>,
 }
 
 impl Reads {
@@ -299,7 +300,12 @@ impl Reads {
             fragments[anchor].push(Fragment { observations: start..end, probs: log_prob });
             start = end;
         }
-        Self { fragments }
+        Self { fragments, site_scale: None }
+    }
+
+    pub fn with_site_scale(mut self, scale: Option<&[f32]>) -> Self {
+        self.site_scale = scale.map(|s| s.to_vec());
+        self
     }
 
     pub fn at(&self, site: usize) -> &[Fragment] {
@@ -321,8 +327,9 @@ impl Reads {
             }
         }
         let max = out.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let scale = self.site_scale.as_ref().map_or(1.0, |s| s[site]);
         for value in out {
-            *value = (*value - max).exp();
+            *value = ((*value - max) * scale).exp();
         }
     }
 }

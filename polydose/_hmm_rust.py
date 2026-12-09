@@ -12,7 +12,8 @@ from typing import Sequence
 import numpy as np
 
 from .hmm import (
-    DEFAULT_READ_ERR, DEFAULT_SEQ_ERR, DEFAULT_UNIF, _dosage_freq_logs, num_states, prepare_observations,
+    DEFAULT_READ_ERR, DEFAULT_SEQ_ERR, DEFAULT_UNIF, _dosage_freq_logs, _fragment_site_scale,
+    num_states, prepare_observations,
 )
 from .model_priors import _validate_alpha, phred_to_error
 
@@ -70,6 +71,12 @@ def _configure(lib: ctypes.CDLL) -> ctypes.CDLL:
                 method.argtypes = [*legacy.argtypes, *extra]
                 method.restype = ctypes.c_int
             lib._priors_supported = True
+    tempered = getattr(lib, "pd_hmm_reads_tempered", None)
+    lib._tempered_reads_supported = False
+    if tempered is not None and lib._priors_supported:
+        tempered.argtypes = [*lib.pd_hmm_reads_with_priors.argtypes, _PTR]
+        tempered.restype = ctypes.c_int
+        lib._tempered_reads_supported = True
     return lib
 
 
@@ -324,6 +331,7 @@ class RustHMM:
         anchor_sites: Sequence[int] | np.ndarray | None = None,
         qual: np.ndarray | None = None,
         alpha_ibd: float | None = None,
+        frag_rho: float = 0.0,
     ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
         """Return dosage posteriors, plus (anchors, states) when requested."""
         a, d = _counts(alt, depth, 1)
@@ -346,11 +354,22 @@ class RustHMM:
         if anchor_sites is not None:
             anchors, smoothed, restore = self._anchor_buffers(anchor_sites, sites, 1)
             args = (_ptr(anchors), len(anchors), _ptr(smoothed))
-        _checked(_native_call(self._lib, "reads", (
+        site_scale = _fragment_site_scale(d, frag_rho)
+        call_args = (
             self._handle, sites, frag.size, _ptr(frag), _ptr(loc), _ptr(allele), _ptr(x_read),
             _ptr(x_site), _ptr(switching), _ptr(likelihood), _probability(read_err, "read_err"),
             _probability(unif, "unif"), _ptr(out), *args,
-        ), alpha_ibd, errors), "fragment calling")
+        )
+        if site_scale is not None:
+            if not getattr(self._lib, "_tempered_reads_supported", False):
+                raise RuntimeError("Tempered fragment calling requires rebuilding the PolyDose Rust HMM library")
+            scale_arr = _array(site_scale, (sites,), "site_scale")
+            status = self._lib.pd_hmm_reads_tempered(
+                *call_args, _validate_alpha(alpha_ibd), None if errors is None else _ptr(errors), _ptr(scale_arr),
+            )
+            _checked(status, "tempered fragment calling")
+        else:
+            _checked(_native_call(self._lib, "reads", call_args, alpha_ibd, errors), "fragment calling")
         if anchor_sites is not None:
             return out, smoothed[0] if restore is None else smoothed[0, restore, :]
         return out
