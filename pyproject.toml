@@ -5,7 +5,8 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "polydose"
 version = "0.2.0"
-description = "Haplotype-aware SNP and structural variant dosage calling for autopolyploids from low-depth sequencing"
+authors = [{name = "Zhicheng Jia"}]
+description = "Haplotype-aware SNP and breakpoint allele dosage calling from low-depth sequencing in diploids and autopolyploids"
 readme = "README.md"
 requires-python = ">=3.10"
 classifiers = [
@@ -22,6 +23,9 @@ dependencies = [
 dev = [
     "pytest>=7.0",
 ]
+
+[project.urls]
+Repository = "https://github.com/forageseed/PolyDose"
 
 [project.scripts]
 polydose = "polydose.cli:main"

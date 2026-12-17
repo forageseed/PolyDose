@@ -10,3 +10,17 @@ dist/
 .pytest_cache/
 kwin/target/
 rust_hmm/target/
+
+# Output paths used in the tutorials
+/work_tiny/
+/work_fixed/
+/work_joint/
+/work_denovo/
+/qc/
+/fixed.json
+/joint.json
+/denovo.json
+/discovery.txt
+/sites.tsv
+/*.vcf.gz
+/*.vcf.gz.tbi
